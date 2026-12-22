@@ -884,35 +884,48 @@ def test_encode_reraises_non_panic_base_exceptions(
 
 def test_special_tokens_returns_known_enum_members(tekkenizer: Tekkenizer) -> None:
     r"""Expose known `SpecialTokens` members present in the Tekken file as a `frozenset`."""
-    tokens = tekkenizer.special_tokens
-
-    assert isinstance(tokens, frozenset)
-    assert SpecialTokens.bos in tokens
-    assert SpecialTokens.eos in tokens
-    assert SpecialTokens.prefix in tokens
-    assert SpecialTokens.suffix in tokens
-    assert SpecialTokens.begin_think not in tokens
-    assert SpecialTokens.end_think not in tokens
+    expected_base = frozenset(
+        {
+            SpecialTokens.unk,
+            SpecialTokens.bos,
+            SpecialTokens.eos,
+            SpecialTokens.begin_inst,
+            SpecialTokens.end_inst,
+            SpecialTokens.begin_tools,
+            SpecialTokens.end_tools,
+            SpecialTokens.begin_tool_results,
+            SpecialTokens.end_tool_results,
+            SpecialTokens.tool_calls,
+            SpecialTokens.img,
+            SpecialTokens.pad,
+            SpecialTokens.img_break,
+            SpecialTokens.img_end,
+            SpecialTokens.prefix,
+            SpecialTokens.middle,
+            SpecialTokens.suffix,
+            SpecialTokens.begin_system,
+            SpecialTokens.end_system,
+            SpecialTokens.begin_tool_content,
+        }
+    )
+    assert tekkenizer.special_tokens == expected_base
 
     # Custom/non-enum special tokens and filler tokens are excluded; added known tokens are included.
     base = deprecated_special_tokens()
-    custom_special_tokens = [
-        *base,
-        SpecialTokenInfo(rank=len(base), token_str=SpecialTokens.begin_think, is_control=True),
-        SpecialTokenInfo(rank=len(base) + 1, token_str=SpecialTokens.end_think, is_control=True),
-        SpecialTokenInfo(rank=len(base) + 2, token_str="[CUSTOM_TOKEN]", is_control=True),
-    ]
     custom_tok = Tekkenizer(
         vocab=quick_vocab([]),
-        special_tokens=custom_special_tokens,
+        special_tokens=[
+            *base,
+            SpecialTokenInfo(rank=len(base), token_str=SpecialTokens.begin_think, is_control=True),
+            SpecialTokenInfo(rank=len(base) + 1, token_str=SpecialTokens.end_think, is_control=True),
+            SpecialTokenInfo(rank=len(base) + 2, token_str="[CUSTOM_TOKEN]", is_control=True),
+        ],
         pattern=r".+",
         vocab_size=256 + 100,
         num_special_tokens=100,
         version=TokenizerVersion.v13,
     )
-    assert SpecialTokens.begin_think in custom_tok.special_tokens
-    assert SpecialTokens.end_think in custom_tok.special_tokens
-    assert all(isinstance(t, SpecialTokens) for t in custom_tok.special_tokens)
+    assert custom_tok.special_tokens == expected_base | {SpecialTokens.begin_think, SpecialTokens.end_think}
 
 
 @pytest.mark.parametrize("policy", list(SpecialTokenPolicy), ids=[p.value for p in SpecialTokenPolicy])

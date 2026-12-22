@@ -193,29 +193,41 @@ def test_missing_model_file_constructor_asserts(tmp_path: Path) -> None:
         SentencePieceTokenizer(model_path=tmp_path / "missing.model.v3")
 
 
-@pytest.mark.parametrize(("filename", "version"), _BUNDLED_SPM_MODELS)
-def test_special_tokens_matches_bundled_spm_models(filename: str, version: TokenizerVersion) -> None:
-    r"""Return a `frozenset` of `SpecialTokens` members that are SentencePiece control tokens."""
-    spm = SentencePieceTokenizer(model_path=_DATA_DIR / filename)
-    tokens = spm.special_tokens
+_V1_SPM_TOKENS = frozenset({SpecialTokens.bos, SpecialTokens.eos})
+_V2_SPM_TOKENS = _V1_SPM_TOKENS | {
+    SpecialTokens.begin_inst,
+    SpecialTokens.end_inst,
+    SpecialTokens.begin_tools,
+    SpecialTokens.end_tools,
+    SpecialTokens.begin_tool_results,
+    SpecialTokens.end_tool_results,
+    SpecialTokens.tool_calls,
+}
+_V3_SPM_TOKENS = _V2_SPM_TOKENS | {
+    SpecialTokens.img,
+    SpecialTokens.prefix,
+    SpecialTokens.middle,
+    SpecialTokens.suffix,
+}
+_V7_SPM_TOKENS = _V3_SPM_TOKENS | {
+    SpecialTokens.img_break,
+    SpecialTokens.img_end,
+    SpecialTokens.begin_system,
+    SpecialTokens.end_system,
+    SpecialTokens.begin_tool_content,
+}
 
-    assert isinstance(tokens, frozenset)
-    assert SpecialTokens.bos in tokens
-    assert SpecialTokens.eos in tokens
-    assert SpecialTokens.unk not in tokens
 
-    if version in {TokenizerVersion.v1, TokenizerVersion.v2}:
-        assert SpecialTokens.prefix not in tokens
-        assert SpecialTokens.suffix not in tokens
-    else:
-        assert SpecialTokens.prefix in tokens
-        assert SpecialTokens.suffix in tokens
-
-    if version >= TokenizerVersion.v7:
-        assert {SpecialTokens.begin_system, SpecialTokens.end_system}.issubset(tokens)
-    else:
-        assert SpecialTokens.begin_system not in tokens
-        assert SpecialTokens.end_system not in tokens
-
-    assert SpecialTokens.begin_think not in tokens
-    assert SpecialTokens.end_think not in tokens
+@pytest.mark.parametrize(
+    ("filename", "expected_tokens"),
+    [
+        pytest.param("tokenizer.model.v1", _V1_SPM_TOKENS, id="v1"),
+        pytest.param("mistral_instruct_tokenizer_240216.model.v2", _V2_SPM_TOKENS, id="v2"),
+        pytest.param("mistral_instruct_tokenizer_240323.model.v3", _V3_SPM_TOKENS, id="v3"),
+        pytest.param("mistral_instruct_tokenizer_241114.model.v7", _V7_SPM_TOKENS, id="v7"),
+        pytest.param("mistral_instruct_tokenizer_241114.model.v7m1", _V7_SPM_TOKENS, id="v7m1"),
+    ],
+)
+def test_special_tokens_matches_bundled_spm_models(filename: str, expected_tokens: frozenset[SpecialTokens]) -> None:
+    r"""Return the exact `frozenset` of `SpecialTokens` members that are SentencePiece control tokens."""
+    assert SentencePieceTokenizer(model_path=_DATA_DIR / filename).special_tokens == expected_tokens
