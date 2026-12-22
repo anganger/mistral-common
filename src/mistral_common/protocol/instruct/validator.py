@@ -70,30 +70,6 @@ _THINK_SPECIAL_TOKENS: Final[frozenset[SpecialTokens]] = frozenset((SpecialToken
 _FIM_SPECIAL_TOKENS: Final[frozenset[SpecialTokens]] = frozenset((SpecialTokens.prefix, SpecialTokens.suffix))
 
 
-def _validate_content_chunk_types(
-    content: str | Sequence[ContentChunk] | None,
-    allowed: tuple[type[ContentChunk], ...],
-    role: Roles,
-) -> None:
-    r"""Validate that all content chunks in a list are of allowed types.
-
-    Args:
-        content: Content to validate. If not a list, returns immediately.
-        allowed: Tuple of ContentChunk subclasses that are allowed.
-        role: The message role (used for both the exception class and error message).
-
-    Raises:
-        MistralCommonException: The role's `Invalid*` exception if content is a
-            list containing any chunk not in `allowed`. Error message includes
-            the role and list of invalid chunk type names.
-    """
-    if not isinstance(content, list):
-        return
-    invalid = sorted({type(chunk).__name__ for chunk in content if not isinstance(chunk, allowed)})
-    if invalid:
-        raise _ROLE_EXCEPTION_CLS[role](f"Unexpected content chunk types in {role} message: {invalid}")
-
-
 class ValidationMode(StrEnum):
     r"""Validation mode controlling which validation rules are applied.
 
@@ -193,8 +169,8 @@ class MistralRequestValidator(Generic[UserMessageType, AssistantMessageType, Too
         self._image_config = image_config
         self._audio_config = audio_config
         self._special_tokens = special_tokens
-        self._supports_think = _THINK_SPECIAL_TOKENS <= special_tokens
-        self._supports_fim = _FIM_SPECIAL_TOKENS <= special_tokens
+        self._supports_think = _THINK_SPECIAL_TOKENS.issubset(special_tokens)
+        self._supports_fim = _FIM_SPECIAL_TOKENS.issubset(special_tokens)
 
     @property
     def mode(self) -> ValidationMode:
@@ -296,15 +272,36 @@ class MistralRequestValidator(Generic[UserMessageType, AssistantMessageType, Too
             raise InvalidRequestException(f"validate_fim_request expects a FIMRequest, got {type(request).__name__}.")
         return request
 
-    def _validate_content_chunk_capabilities(
+    def _validate_content_chunks(
         self,
         content: str | Sequence[ContentChunk] | None,
+        allowed: tuple[type[ContentChunk], ...],
         role: Roles,
     ) -> None:
-        r"""Validate that content chunks are supported by the loaded tokenizer's capabilities."""
+        r"""Validate content chunk types and loaded tokenizer capabilities.
+
+        Checks version-allowed chunk types first, then rejects chunks whose
+        required encoder config or special tokens are absent from the loaded
+        tokenizer.
+
+        Args:
+            content: Content to validate. If not a list, returns immediately.
+            allowed: Tuple of ContentChunk subclasses allowed for this role and
+                tokenizer version.
+            role: The message role (used for both the exception class and error
+                message).
+
+        Raises:
+            MistralCommonException: The role's `Invalid*` exception if `content`
+                contains disallowed chunk types or chunks unsupported by the
+                loaded tokenizer's capabilities.
+        """
         if not isinstance(content, list):
             return
         exception_cls = _ROLE_EXCEPTION_CLS[role]
+        invalid = sorted({type(chunk).__name__ for chunk in content if not isinstance(chunk, allowed)})
+        if invalid:
+            raise exception_cls(f"Unexpected content chunk types in {role} message: {invalid}")
         for chunk in content:
             if self._image_config is None and isinstance(chunk, (ImageChunk, ImageURLChunk)):
                 raise exception_cls(
@@ -358,19 +355,19 @@ class MistralRequestValidator(Generic[UserMessageType, AssistantMessageType, Too
 
     def _validate_user_content_chunks(self, content: str | Sequence[ContentChunk] | None) -> None:
         r"""v1/v2 user messages accept text content only (image >= v3, audio >= v7)."""
-        _validate_content_chunk_types(content, (TextChunk,), Roles.user)
+        self._validate_content_chunks(content=content, allowed=(TextChunk,), role=Roles.user)
 
     def _validate_assistant_content_chunks(self, content: str | Sequence[ContentChunk] | None) -> None:
         r"""Pre-v13 assistant messages accept text content only."""
-        _validate_content_chunk_types(content, (TextChunk,), Roles.assistant)
+        self._validate_content_chunks(content=content, allowed=(TextChunk,), role=Roles.assistant)
 
     def _validate_system_content_chunks(self, content: str | Sequence[ContentChunk] | None) -> None:
         r"""v1-v3 system messages accept text content only."""
-        _validate_content_chunk_types(content, (TextChunk,), Roles.system)
+        self._validate_content_chunks(content=content, allowed=(TextChunk,), role=Roles.system)
 
     def _validate_tool_content_chunks(self, content: str | Sequence[ContentChunk] | None) -> None:
         r"""Pre-v15 tool messages accept text content only."""
-        _validate_content_chunk_types(content, (TextChunk,), Roles.tool)
+        self._validate_content_chunks(content=content, allowed=(TextChunk,), role=Roles.tool)
 
     def _validate_tool_message_name(self, message: ToolMessageType) -> None:
         r"""Check that a tool message's optional name is valid.
@@ -651,8 +648,11 @@ class MistralRequestValidatorV3(MistralRequestValidator):
 
     def _validate_user_content_chunks(self, content: str | Sequence[ContentChunk] | None) -> None:
         r"""v3 user messages accept text and image chunks (audio >= v7)."""
-        _validate_content_chunk_types(content, (TextChunk, ImageChunk, ImageURLChunk), Roles.user)
-        self._validate_content_chunk_capabilities(content=content, role=Roles.user)
+        self._validate_content_chunks(
+            content=content,
+            allowed=(TextChunk, ImageChunk, ImageURLChunk),
+            role=Roles.user,
+        )
 
     def validate_fim_request(self, request: FIMRequest) -> FIMRequest:
         r"""Validate a FIM request against the tokenizer's special tokens.
@@ -756,17 +756,15 @@ class MistralRequestValidatorV5(MistralRequestValidatorV3):
 
     def _validate_user_content_chunks(self, content: str | Sequence[ContentChunk] | None) -> None:
         r"""v7+ user messages accept text, image and audio chunks."""
-        _validate_content_chunk_types(
-            content,
-            (TextChunk, ImageChunk, ImageURLChunk, AudioChunk, AudioURLChunk),
-            Roles.user,
+        self._validate_content_chunks(
+            content=content,
+            allowed=(TextChunk, ImageChunk, ImageURLChunk, AudioChunk, AudioURLChunk),
+            role=Roles.user,
         )
-        self._validate_content_chunk_capabilities(content=content, role=Roles.user)
 
     def _validate_system_content_chunks(self, content: str | Sequence[ContentChunk] | None) -> None:
         r"""v7/v11 system messages accept text and audio chunks."""
-        _validate_content_chunk_types(content, (TextChunk, AudioChunk), Roles.system)
-        self._validate_content_chunk_capabilities(content=content, role=Roles.system)
+        self._validate_content_chunks(content=content, allowed=(TextChunk, AudioChunk), role=Roles.system)
 
     def _validate_system_prompt_and_audio(self, messages: list[UATS]) -> None:
         r"""Validates that system prompts and audio chunks are not used together prior to v13."""
@@ -811,13 +809,11 @@ class MistralRequestValidatorV13(MistralRequestValidatorV5):
 
     def _validate_assistant_content_chunks(self, content: str | Sequence[ContentChunk] | None) -> None:
         r"""v13+ assistant messages accept text and thinking chunks."""
-        _validate_content_chunk_types(content, (TextChunk, ThinkChunk), Roles.assistant)
-        self._validate_content_chunk_capabilities(content=content, role=Roles.assistant)
+        self._validate_content_chunks(content=content, allowed=(TextChunk, ThinkChunk), role=Roles.assistant)
 
     def _validate_system_content_chunks(self, content: str | Sequence[ContentChunk] | None) -> None:
         r"""v13 system messages accept text, audio and thinking chunks."""
-        _validate_content_chunk_types(content, (TextChunk, AudioChunk, ThinkChunk), Roles.system)
-        self._validate_content_chunk_capabilities(content=content, role=Roles.system)
+        self._validate_content_chunks(content=content, allowed=(TextChunk, AudioChunk, ThinkChunk), role=Roles.system)
 
     def _validate_system_prompt_and_audio(self, messages: list[UATS]) -> None:
         r"""Allow system prompts and audio chunks to coexist."""
@@ -893,17 +889,15 @@ class MistralRequestValidatorV15(MistralRequestValidatorV13):
 
     def _validate_system_content_chunks(self, content: str | Sequence[ContentChunk] | None) -> None:
         r"""v15 system messages accept text and audio but reject thinking chunks."""
-        _validate_content_chunk_types(content, (TextChunk, AudioChunk), Roles.system)
-        self._validate_content_chunk_capabilities(content=content, role=Roles.system)
+        self._validate_content_chunks(content=content, allowed=(TextChunk, AudioChunk), role=Roles.system)
 
     def _validate_tool_content_chunks(self, content: str | Sequence[ContentChunk] | None) -> None:
         r"""v15 tool messages accept text, image, and audio chunks (no thinking)."""
-        _validate_content_chunk_types(
-            content,
-            (TextChunk, ImageChunk, ImageURLChunk, AudioChunk, AudioURLChunk),
-            Roles.tool,
+        self._validate_content_chunks(
+            content=content,
+            allowed=(TextChunk, ImageChunk, ImageURLChunk, AudioChunk, AudioURLChunk),
+            role=Roles.tool,
         )
-        self._validate_content_chunk_capabilities(content=content, role=Roles.tool)
 
     def _validate_model_settings(self, request: InstructRequestType) -> None:
         pass
