@@ -11,6 +11,8 @@ rejection always comes from the validator rule under test and never from
 message/request construction.
 """
 
+import copy
+import pickle
 import re
 from typing import Any
 
@@ -27,9 +29,11 @@ from mistral_common.exceptions import (
     InvalidToolSchemaException,
     InvalidUserMessageException,
 )
+from mistral_common.protocol.fim.request import FIMRequest
 from mistral_common.protocol.instruct.chunk import (
     AudioChunk,
     AudioURLChunk,
+    ThinkChunk,
 )
 from mistral_common.protocol.instruct.messages import (
     AssistantMessage,
@@ -57,7 +61,14 @@ from mistral_common.protocol.instruct.validator import (
     ValidationMode,
     get_validator,
 )
-from mistral_common.tokens.tokenizers.base import MediaEncodingPolicy, SpecialTokenPolicy, TokenizerVersion
+from mistral_common.tokens.tokenizers.audio import AudioConfig, AudioSpectrogramConfig
+from mistral_common.tokens.tokenizers.base import (
+    MediaEncodingPolicy,
+    SpecialTokenPolicy,
+    SpecialTokens,
+    TokenizerVersion,
+)
+from mistral_common.tokens.tokenizers.image import ImageConfig
 from mistral_common.tokens.tokenizers.instruct import (
     InstructTokenizerV1,
     InstructTokenizerV2,
@@ -1701,3 +1712,186 @@ def test_leading_tool_wins_over_system_prompt_with_audio(
     _assert_validate_and_encode_raise(
         version, mode, _end_for_mode(mode, messages), InvalidMessageStructureException, _MUST_START_WITH_USER_OR_SYSTEM
     )
+
+
+def _dummy_image_config() -> ImageConfig:
+    return ImageConfig(image_patch_size=14, max_image_size=1024)
+
+
+def _dummy_audio_config() -> AudioConfig:
+    return AudioConfig(
+        sampling_rate=16_000,
+        frame_rate=12.5,
+        encoding_config=AudioSpectrogramConfig(num_mel_bins=128, hop_length=160, window_size=400),
+    )
+
+
+class TestTokenizerCapabilityValidation:
+    r"""Capability-aware validation when `image_config`, `audio_config`, and `special_tokens` are supplied."""
+
+    @pytest.mark.parametrize("version", [v for v in _ALL_VERSIONS if v >= TokenizerVersion.v3], ids=lambda v: v.value)
+    @pytest.mark.parametrize("mode", list(ValidationMode))
+    @pytest.mark.parametrize("chunk_name", ["image", "image_url"])
+    def test_user_image_chunks_require_image_config_when_explicitly_none(
+        self, version: TokenizerVersion, mode: ValidationMode, chunk_name: str
+    ) -> None:
+        messages = _end_for_mode(mode, _user_convo(get_content_chunks((chunk_name,))))
+
+        # Omitted (permissive) and explicit ImageConfig both accept.
+        get_validator(version, mode).validate_messages(messages)
+        get_validator(version, mode, image_config=_dummy_image_config()).validate_messages(messages)
+
+        # Explicit None rejects with InvalidUserMessageException.
+        with pytest.raises(InvalidUserMessageException, match=r"Image chunks in user message are not supported"):
+            get_validator(version, mode, image_config=None).validate_messages(messages)
+
+    @pytest.mark.parametrize("mode", list(ValidationMode))
+    @pytest.mark.parametrize("chunk_name", ["image", "image_url"])
+    def test_v15_tool_image_chunks_require_image_config_when_explicitly_none(
+        self, mode: ValidationMode, chunk_name: str
+    ) -> None:
+        messages = _end_for_mode(mode, _tool_convo(get_content_chunks((chunk_name,))))
+
+        get_validator(TokenizerVersion.v15, mode).validate_messages(messages)
+        get_validator(TokenizerVersion.v15, mode, image_config=_dummy_image_config()).validate_messages(messages)
+
+        with pytest.raises(InvalidToolMessageException, match=r"Image chunks in tool message are not supported"):
+            get_validator(TokenizerVersion.v15, mode, image_config=None).validate_messages(messages)
+
+    @pytest.mark.parametrize("version", _V7_AND_LATER_VERSIONS, ids=lambda v: v.value)
+    @pytest.mark.parametrize("mode", list(ValidationMode))
+    @pytest.mark.parametrize("chunk_name", ["audio", "audio_url"])
+    def test_user_audio_chunks_require_audio_config_when_explicitly_none(
+        self, version: TokenizerVersion, mode: ValidationMode, chunk_name: str
+    ) -> None:
+        messages = _end_for_mode(mode, _user_convo(get_content_chunks((chunk_name,))))
+
+        get_validator(version, mode).validate_messages(messages)
+        get_validator(version, mode, audio_config=_dummy_audio_config()).validate_messages(messages)
+
+        with pytest.raises(InvalidUserMessageException, match=r"Audio chunks in user message are not supported"):
+            get_validator(version, mode, audio_config=None).validate_messages(messages)
+
+    @pytest.mark.parametrize("version", _V7_AND_LATER_VERSIONS, ids=lambda v: v.value)
+    @pytest.mark.parametrize("mode", list(ValidationMode))
+    def test_system_audio_chunks_require_audio_config_when_explicitly_none(
+        self, version: TokenizerVersion, mode: ValidationMode
+    ) -> None:
+        messages = _end_for_mode(mode, _system_convo(get_content_chunks(("audio",))))
+
+        get_validator(version, mode).validate_messages(messages)
+        get_validator(version, mode, audio_config=_dummy_audio_config()).validate_messages(messages)
+
+        with pytest.raises(InvalidSystemPromptException, match=r"Audio chunks in system message are not supported"):
+            get_validator(version, mode, audio_config=None).validate_messages(messages)
+
+    @pytest.mark.parametrize("mode", list(ValidationMode))
+    @pytest.mark.parametrize("chunk_name", ["audio", "audio_url"])
+    def test_v15_tool_audio_chunks_require_audio_config_when_explicitly_none(
+        self, mode: ValidationMode, chunk_name: str
+    ) -> None:
+        messages = _end_for_mode(mode, _tool_convo(get_content_chunks((chunk_name,))))
+
+        get_validator(TokenizerVersion.v15, mode).validate_messages(messages)
+        get_validator(TokenizerVersion.v15, mode, audio_config=_dummy_audio_config()).validate_messages(messages)
+
+        with pytest.raises(InvalidToolMessageException, match=r"Audio chunks in tool message are not supported"):
+            get_validator(TokenizerVersion.v15, mode, audio_config=None).validate_messages(messages)
+
+    @pytest.mark.parametrize("version", _POST_V13_VERSIONS, ids=lambda v: v.value)
+    @pytest.mark.parametrize("mode", list(ValidationMode))
+    @pytest.mark.parametrize(
+        "missing_tokens",
+        [
+            frozenset(),
+            frozenset({SpecialTokens.begin_think}),
+            frozenset({SpecialTokens.end_think}),
+        ],
+        ids=["none", "missing-end-think", "missing-begin-think"],
+    )
+    def test_assistant_think_chunks_require_think_special_tokens(
+        self, version: TokenizerVersion, mode: ValidationMode, missing_tokens: frozenset[SpecialTokens]
+    ) -> None:
+        messages = _end_for_mode(mode, _assistant_convo([ThinkChunk(thinking="plan")]))
+
+        # Permissive when special_tokens is omitted, and accepted when both think tokens are present.
+        get_validator(version, mode).validate_messages(messages)
+        get_validator(
+            version, mode, special_tokens=frozenset({SpecialTokens.begin_think, SpecialTokens.end_think})
+        ).validate_messages(messages)
+
+        with pytest.raises(InvalidAssistantMessageException, match=r"Thinking chunks in assistant message"):
+            get_validator(version, mode, special_tokens=missing_tokens).validate_messages(messages)
+
+    @pytest.mark.parametrize("mode", list(ValidationMode))
+    @pytest.mark.parametrize(
+        "missing_tokens",
+        [
+            frozenset(),
+            frozenset({SpecialTokens.begin_think}),
+            frozenset({SpecialTokens.end_think}),
+        ],
+        ids=["none", "missing-end-think", "missing-begin-think"],
+    )
+    def test_v13_system_think_chunks_require_think_special_tokens(
+        self, mode: ValidationMode, missing_tokens: frozenset[SpecialTokens]
+    ) -> None:
+        messages = _end_for_mode(mode, _system_convo([ThinkChunk(thinking="plan")]))
+
+        get_validator(TokenizerVersion.v13, mode).validate_messages(messages)
+        get_validator(
+            TokenizerVersion.v13,
+            mode,
+            special_tokens=frozenset({SpecialTokens.begin_think, SpecialTokens.end_think}),
+        ).validate_messages(messages)
+
+        with pytest.raises(InvalidSystemPromptException, match=r"Thinking chunks in system message"):
+            get_validator(TokenizerVersion.v13, mode, special_tokens=missing_tokens).validate_messages(messages)
+
+    @pytest.mark.parametrize("version", [v for v in _ALL_VERSIONS if v >= TokenizerVersion.v3], ids=lambda v: v.value)
+    @pytest.mark.parametrize("mode", list(ValidationMode))
+    @pytest.mark.parametrize(
+        "missing_tokens",
+        [
+            frozenset(),
+            frozenset({SpecialTokens.prefix}),
+            frozenset({SpecialTokens.suffix}),
+        ],
+        ids=["none", "missing-suffix", "missing-prefix"],
+    )
+    def test_validate_fim_request_requires_prefix_and_suffix_on_v3_plus(
+        self, version: TokenizerVersion, mode: ValidationMode, missing_tokens: frozenset[SpecialTokens]
+    ) -> None:
+        fim_request = FIMRequest(prompt="def f(", suffix="return 1")
+
+        # Permissive when special_tokens is omitted, and accepted when both markers are present.
+        assert get_validator(version, mode).validate_fim_request(fim_request) is fim_request
+        assert (
+            get_validator(
+                version, mode, special_tokens=frozenset({SpecialTokens.prefix, SpecialTokens.suffix})
+            ).validate_fim_request(fim_request)
+            is fim_request
+        )
+
+        with pytest.raises(InvalidRequestException, match=r"FIM is not supported by this tokenizer"):
+            get_validator(version, mode, special_tokens=missing_tokens).validate_fim_request(fim_request)
+
+    def test_validate_fim_request_rejects_non_fim_request(self) -> None:
+        validator = get_validator(TokenizerVersion.v3, ValidationMode.serving)
+        with pytest.raises(InvalidRequestException, match=r"validate_fim_request expects a FIMRequest"):
+            validator.validate_fim_request("not-a-fim-request")  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "round_trip",
+        [lambda v: pickle.loads(pickle.dumps(v)), copy.deepcopy],
+        ids=["pickle", "deepcopy"],
+    )
+    def test_unset_sentinel_survives_pickle_and_deepcopy(self, round_trip: Any) -> None:
+        image_messages = _user_convo(get_content_chunks(("image",)))
+
+        permissive = round_trip(get_validator(TokenizerVersion.v3, ValidationMode.serving))
+        permissive.validate_messages(image_messages)
+
+        strict = round_trip(get_validator(TokenizerVersion.v3, ValidationMode.serving, image_config=None))
+        with pytest.raises(InvalidUserMessageException, match=r"Image chunks in user message are not supported"):
+            strict.validate_messages(image_messages)

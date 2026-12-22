@@ -16,6 +16,9 @@ from PIL import Image
 from mistral_common.exceptions import (
     InvalidAssistantMessageException,
     InvalidRequestException,
+    InvalidSystemPromptException,
+    InvalidToolMessageException,
+    InvalidUserMessageException,
     TokenizerException,
     UnsupportedTokenizerFeatureException,
 )
@@ -28,6 +31,7 @@ from mistral_common.protocol.instruct.chunk import (
     ImageURL,
     ImageURLChunk,
     TextChunk,
+    ThinkChunk,
 )
 from mistral_common.protocol.instruct.messages import (
     AssistantMessage,
@@ -39,11 +43,12 @@ from mistral_common.protocol.instruct.messages import (
 from mistral_common.protocol.instruct.normalize import InstructRequestNormalizer
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from mistral_common.protocol.instruct.tool_calls import FunctionCall, ToolCall
-from mistral_common.protocol.instruct.validator import MistralRequestValidatorV3, ValidationMode
+from mistral_common.protocol.instruct.validator import MistralRequestValidatorV3, ValidationMode, get_validator
 from mistral_common.tokens.tokenizers.base import (
     InstructRequest,
     MediaEncodingPolicy,
     SpecialTokenPolicy,
+    SpecialTokens,
     Tokenized,
     TokenizerVersion,
 )
@@ -307,7 +312,13 @@ def _build_chat_request(truncate_for_context_length: bool) -> ChatCompletionRequ
     )
 
 
-def _write_tekken_file(directory: Path, file_name: str, version: TokenizerVersion) -> Path:
+def _write_tekken_file(
+    directory: Path,
+    file_name: str,
+    version: TokenizerVersion,
+    *,
+    add_think: bool = False,
+) -> Path:
     r"""Write a Tekken file. Synthetic formatting-only tokenizer; its IDs are not released-vocabulary evidence."""
     path = directory / file_name
     payload: dict[str, object] = {
@@ -318,7 +329,7 @@ def _write_tekken_file(directory: Path, file_name: str, version: TokenizerVersio
             "version": version.value,
         },
         "vocab": quick_vocab(),
-        "special_tokens": get_special_tokens(tokenizer_version=version),
+        "special_tokens": get_special_tokens(tokenizer_version=version, add_think=add_think),
     }
     if version.supports_model_settings:
         payload["model_settings_builder"] = {}
@@ -898,3 +909,167 @@ def test_encode_chat_completion_audio_placeholder_skips_io_and_decoding() -> Non
     text = decode_keep(tokenizer=tokenizer, tokenized=tokenized)
     assert "[BEGIN_AUDIO]" not in text
     assert text == "<s>[INST][AUDIO]a[AUDIO][AUDIO][/INST]c</s>[INST]b[AUDIO][/INST]"
+
+
+@pytest.mark.parametrize("media_encoding_policy", list(MediaEncodingPolicy))
+@pytest.mark.parametrize(
+    "chunk",
+    [
+        pytest.param(ImageChunk(image=Image.new("RGB", (16, 16), "red")), id="image-chunk"),
+        pytest.param(ImageURLChunk(image_url=ImageURL(url="https://nonexistent.invalid/img.png")), id="image-url"),
+    ],
+)
+@pytest.mark.usefixtures("forbid_media_io")
+def test_text_only_tokenizer_rejects_image_chunks_with_typed_exception(
+    media_encoding_policy: MediaEncodingPolicy,
+    chunk: ImageChunk | ImageURLChunk,
+) -> None:
+    r"""Reject image chunks on a text-only tokenizer with `InvalidUserMessageException` before media I/O."""
+    tokenizer = MistralTokenizer.v3(is_tekken=True, is_mm=False)
+    request: ChatCompletionRequest = ChatCompletionRequest(messages=[UserMessage(content=[chunk])])
+
+    with pytest.raises(InvalidUserMessageException, match=r"Image chunks in user message are not supported"):
+        tokenizer.encode_chat_completion(request=request, media_encoding_policy=media_encoding_policy)
+
+
+@pytest.mark.parametrize("media_encoding_policy", list(MediaEncodingPolicy))
+@pytest.mark.parametrize(
+    "chunk",
+    [
+        pytest.param(AudioChunk(input_audio=b"not-valid-audio-bytes"), id="audio-chunk"),
+        pytest.param(AudioURLChunk(audio_url=AudioURL(url="https://nonexistent.invalid/clip.wav")), id="audio-url"),
+    ],
+)
+@pytest.mark.usefixtures("forbid_media_io")
+def test_text_only_tokenizer_rejects_audio_chunks_with_typed_exception(
+    media_encoding_policy: MediaEncodingPolicy,
+    chunk: AudioChunk | AudioURLChunk,
+) -> None:
+    r"""Reject audio chunks on a text-only v7+ tokenizer with `InvalidUserMessageException` before media I/O."""
+    tokenizer = MistralTokenizer.v7(is_mm=False)
+    request: ChatCompletionRequest = ChatCompletionRequest(messages=[UserMessage(content=[chunk])])
+
+    with pytest.raises(InvalidUserMessageException, match=r"Audio chunks in user message are not supported"):
+        tokenizer.encode_chat_completion(request=request, media_encoding_policy=media_encoding_policy)
+
+
+@pytest.mark.usefixtures("forbid_media_io")
+def test_text_only_tokenizer_rejects_system_audio_chunk_with_typed_exception(tmp_path: Path) -> None:
+    r"""Reject audio chunks in system messages on a text-only tokenizer with `InvalidSystemPromptException`."""
+    path = _write_tekken_file(directory=tmp_path, file_name="tekken_v13.json", version=TokenizerVersion.v13)
+    tokenizer = MistralTokenizer.from_file(tokenizer_filename=path)
+    request: ChatCompletionRequest = ChatCompletionRequest(
+        messages=[SystemMessage(content=[AudioChunk(input_audio=b"not-valid-audio-bytes")]), UserMessage(content="a")]
+    )
+
+    with pytest.raises(InvalidSystemPromptException, match=r"Audio chunks in system message are not supported"):
+        tokenizer.encode_chat_completion(request=request, media_encoding_policy=MediaEncodingPolicy.TOKENIZED)
+
+
+@pytest.mark.parametrize(
+    ("chunk", "expected_match"),
+    [
+        pytest.param(
+            ImageChunk(image=Image.new("RGB", (16, 16), "red")),
+            r"Image chunks in tool message are not supported",
+            id="image-chunk",
+        ),
+        pytest.param(
+            ImageURLChunk(image_url=ImageURL(url="https://nonexistent.invalid/img.png")),
+            r"Image chunks in tool message are not supported",
+            id="image-url",
+        ),
+        pytest.param(
+            AudioChunk(input_audio=b"not-valid-audio-bytes"),
+            r"Audio chunks in tool message are not supported",
+            id="audio-chunk",
+        ),
+        pytest.param(
+            AudioURLChunk(audio_url=AudioURL(url="https://nonexistent.invalid/clip.wav")),
+            r"Audio chunks in tool message are not supported",
+            id="audio-url",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("forbid_media_io")
+def test_text_only_v15_rejects_media_in_tool_message_with_typed_exception(
+    tmp_path: Path,
+    chunk: ImageChunk | ImageURLChunk | AudioChunk | AudioURLChunk,
+    expected_match: str,
+) -> None:
+    r"""Reject image/audio chunks in v15 tool messages on a text-only tokenizer with `InvalidToolMessageException`."""
+    path = _write_tekken_file(directory=tmp_path, file_name="tekken_v15.json", version=TokenizerVersion.v15)
+    tokenizer = MistralTokenizer.from_file(tokenizer_filename=path)
+    request: ChatCompletionRequest = ChatCompletionRequest(
+        messages=[
+            UserMessage(content="a"),
+            AssistantMessage(tool_calls=[_tool_call("call12345")]),
+            ToolMessage(content=[chunk], tool_call_id="call12345"),
+        ]
+    )
+
+    with pytest.raises(InvalidToolMessageException, match=expected_match):
+        tokenizer.encode_chat_completion(request=request, media_encoding_policy=MediaEncodingPolicy.TOKENIZED)
+
+
+@pytest.mark.parametrize("version", [TokenizerVersion.v13, TokenizerVersion.v15], ids=lambda v: v.value)
+def test_v13_v15_think_chunk_validation_matches_tokenizer_special_tokens(
+    tmp_path: Path, version: TokenizerVersion
+) -> None:
+    r"""Reject `ThinkChunk` when `[THINK]`/`[/THINK]` are absent and encode when present."""
+    no_think_path = _write_tekken_file(
+        directory=tmp_path, file_name=f"tekken_{version.value}_no_think.json", version=version, add_think=False
+    )
+    with_think_path = _write_tekken_file(
+        directory=tmp_path, file_name=f"tekken_{version.value}_think.json", version=version, add_think=True
+    )
+    no_think_tokenizer = MistralTokenizer.from_file(tokenizer_filename=no_think_path)
+    with_think_tokenizer = MistralTokenizer.from_file(tokenizer_filename=with_think_path)
+
+    assistant_request: ChatCompletionRequest = ChatCompletionRequest(
+        messages=[
+            UserMessage(content="hi"),
+            AssistantMessage(content=[ThinkChunk(thinking="plan"), TextChunk(text="answer")]),
+            UserMessage(content="next"),
+        ]
+    )
+    with pytest.raises(InvalidAssistantMessageException, match=r"Thinking chunks in assistant message"):
+        no_think_tokenizer.encode_chat_completion(
+            request=assistant_request, media_encoding_policy=MediaEncodingPolicy.TOKENIZED
+        )
+    encoded = with_think_tokenizer.encode_chat_completion(
+        request=assistant_request, media_encoding_policy=MediaEncodingPolicy.TOKENIZED
+    )
+    assert "[THINK]" in decode_keep(tokenizer=with_think_tokenizer, tokenized=encoded)
+
+    if version == TokenizerVersion.v13:
+        system_request: ChatCompletionRequest = ChatCompletionRequest(
+            messages=[
+                SystemMessage(content=[ThinkChunk(thinking="sys-plan"), TextChunk(text="sys")]),
+                UserMessage(content="hi"),
+            ]
+        )
+        with pytest.raises(InvalidSystemPromptException, match=r"Thinking chunks in system message"):
+            no_think_tokenizer.encode_chat_completion(
+                request=system_request, media_encoding_policy=MediaEncodingPolicy.TOKENIZED
+            )
+        sys_encoded = with_think_tokenizer.encode_chat_completion(
+            request=system_request, media_encoding_policy=MediaEncodingPolicy.TOKENIZED
+        )
+        assert "[THINK]" in decode_keep(tokenizer=with_think_tokenizer, tokenized=sys_encoded)
+
+
+def test_encode_fim_v3_missing_special_tokens_raises_invalid_request() -> None:
+    r"""Reject `encode_fim` on a v3+ validator lacking `[PREFIX]`/`[SUFFIX]` with `InvalidRequestException`."""
+    _, normalizer, encoder = _build_mocks()
+    validator = get_validator(
+        TokenizerVersion.v3,
+        ValidationMode.serving,
+        special_tokens=frozenset({SpecialTokens.bos, SpecialTokens.eos}),
+    )
+    tokenizer: MistralTokenizer = MistralTokenizer(
+        instruct_tokenizer=encoder, validator=validator, request_normalizer=normalizer
+    )
+    with pytest.raises(InvalidRequestException, match=r"FIM is not supported by this tokenizer"):
+        tokenizer.encode_fim(request=_build_with_suffix_request())
+    encoder.encode_fim.assert_not_called()

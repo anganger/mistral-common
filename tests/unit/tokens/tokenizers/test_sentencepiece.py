@@ -5,7 +5,7 @@ import pytest
 
 import mistral_common
 from mistral_common.exceptions import TokenizerException
-from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy, Tokenizer, TokenizerVersion
+from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy, SpecialTokens, Tokenizer, TokenizerVersion
 from mistral_common.tokens.tokenizers.sentencepiece import (
     SentencePieceTokenizer,
     get_spm_version,
@@ -191,3 +191,32 @@ def test_missing_model_file_constructor_asserts(tmp_path: Path) -> None:
     r"""Distinguish construction from detection: a missing path fails the constructor assertion."""
     with pytest.raises(AssertionError):
         SentencePieceTokenizer(model_path=tmp_path / "missing.model.v3")
+
+
+@pytest.mark.parametrize(("filename", "version"), _BUNDLED_SPM_MODELS)
+def test_special_tokens_matches_bundled_spm_models(filename: str, version: TokenizerVersion) -> None:
+    r"""Return a `frozenset` of `SpecialTokens` members that are SentencePiece control tokens."""
+    spm = SentencePieceTokenizer(model_path=_DATA_DIR / filename)
+    tokens = spm.special_tokens
+
+    assert isinstance(tokens, frozenset)
+    assert tokens == frozenset(tok for tok in SpecialTokens if spm.is_special(tok.value))
+    assert SpecialTokens.bos in tokens
+    assert SpecialTokens.eos in tokens
+    assert SpecialTokens.unk not in tokens
+
+    if version in {TokenizerVersion.v1, TokenizerVersion.v2}:
+        assert SpecialTokens.prefix not in tokens
+        assert SpecialTokens.suffix not in tokens
+    else:
+        assert SpecialTokens.prefix in tokens
+        assert SpecialTokens.suffix in tokens
+
+    if version >= TokenizerVersion.v7:
+        assert {SpecialTokens.begin_system, SpecialTokens.end_system}.issubset(tokens)
+    else:
+        assert SpecialTokens.begin_system not in tokens
+        assert SpecialTokens.end_system not in tokens
+
+    assert SpecialTokens.begin_think not in tokens
+    assert SpecialTokens.end_think not in tokens
