@@ -558,14 +558,19 @@ def _chunk_policy_ids(rows: list[tuple[TokenizerVersion, str, bool]]) -> list[st
 _CHUNK_TYPE_NAMES = {"audio": "AudioChunk", "image_url": "ImageURLChunk"}
 
 
-def _sorted_unique_rows() -> list[tuple[TokenizerVersion, str | None]]:
-    r"""One row per version with the expected sorted-unique rejection message, or `None` when accepted."""
+def _first_invalid_chunk_rows() -> list[tuple[TokenizerVersion, str | None]]:
+    r"""One row per version with the expected first-invalid-chunk rejection message, or `None` when accepted."""
     rows: list[tuple[TokenizerVersion, str | None]] = []
     for version in _ALL_VERSIONS:
-        rejected = sorted(
-            _CHUNK_TYPE_NAMES[name] for name in _CHUNK_TYPE_NAMES if not _user_chunk_allowed(version, name)
+        first_rejected = next(
+            (_CHUNK_TYPE_NAMES[name] for name in ("audio", "image_url") if not _user_chunk_allowed(version, name)),
+            None,
         )
-        match = rf"Unexpected content chunk types in user message: {re.escape(str(rejected))}" if rejected else None
+        match = (
+            rf"Unexpected content chunk type in user message: {re.escape(first_rejected)}$"
+            if first_rejected is not None
+            else None
+        )
         rows.append((version, match))
     return rows
 
@@ -584,7 +589,7 @@ class TestChunkPolicyAcrossVersions:
         if allowed:
             validator.validate_messages(request.messages)
         else:
-            with pytest.raises(InvalidUserMessageException, match="Unexpected content chunk types in user message"):
+            with pytest.raises(InvalidUserMessageException, match="Unexpected content chunk type in user message"):
                 validator.validate_messages(request.messages)
 
     @pytest.mark.parametrize(
@@ -597,7 +602,7 @@ class TestChunkPolicyAcrossVersions:
         if allowed:
             validator.validate_messages(_system_convo(get_content_chunks((chunk_name,))))
         else:
-            with pytest.raises(InvalidSystemPromptException, match="Unexpected content chunk types in system message"):
+            with pytest.raises(InvalidSystemPromptException, match="Unexpected content chunk type in system message"):
                 validator.validate_messages(_system_convo(get_content_chunks((chunk_name,))))
 
     @pytest.mark.parametrize(
@@ -611,7 +616,7 @@ class TestChunkPolicyAcrossVersions:
             validator.validate_messages(_assistant_convo(get_content_chunks((chunk_name,))))
         else:
             with pytest.raises(
-                InvalidAssistantMessageException, match="Unexpected content chunk types in assistant message"
+                InvalidAssistantMessageException, match="Unexpected content chunk type in assistant message"
             ):
                 validator.validate_messages(_assistant_convo(get_content_chunks((chunk_name,))))
 
@@ -626,17 +631,18 @@ class TestChunkPolicyAcrossVersions:
         if allowed:
             validator.validate_messages(_tool_convo(get_content_chunks((chunk_name,))))
         else:
-            with pytest.raises(InvalidToolMessageException, match="Unexpected content chunk types in tool message"):
+            with pytest.raises(InvalidToolMessageException, match="Unexpected content chunk type in tool message"):
                 validator.validate_messages(_tool_convo(get_content_chunks((chunk_name,))))
 
     @pytest.mark.parametrize(
         ("version", "match"),
-        _sorted_unique_rows(),
+        _first_invalid_chunk_rows(),
         ids=[
-            f"{version.value}-{'accepted' if match is None else 'rejected'}" for version, match in _sorted_unique_rows()
+            f"{version.value}-{'accepted' if match is None else 'rejected'}"
+            for version, match in _first_invalid_chunk_rows()
         ],
     )
-    def test_reports_sorted_unique_invalid_chunk_types(self, version: TokenizerVersion, match: str | None) -> None:
+    def test_reports_first_invalid_chunk_type(self, version: TokenizerVersion, match: str | None) -> None:
         validator = _make_validator(version, ValidationMode.serving)
         chunks = get_content_chunks(("audio", "image_url"))
         if match is None:
@@ -682,7 +688,7 @@ class TestChunkPolicyAcrossVersions:
     ) -> None:
         # Pre-v7 user messages reject audio chunks before any system/audio rule.
         validator = _make_validator(version, ValidationMode.serving)
-        with pytest.raises(InvalidUserMessageException, match="Unexpected content chunk types in user message"):
+        with pytest.raises(InvalidUserMessageException, match="Unexpected content chunk type in user message"):
             validator.validate_messages(
                 messages=[
                     SystemMessage(content="This is a system prompt"),
@@ -707,7 +713,7 @@ class TestChunkPolicyAcrossVersions:
         self, version: TokenizerVersion, audio_content_chunk: AudioChunk | AudioURLChunk
     ) -> None:
         validator = _make_validator(version, ValidationMode.serving)
-        with pytest.raises(InvalidUserMessageException, match="Unexpected content chunk types in user message"):
+        with pytest.raises(InvalidUserMessageException, match="Unexpected content chunk type in user message"):
             validator.validate_messages(
                 messages=[
                     UserMessage(content=[audio_content_chunk]),

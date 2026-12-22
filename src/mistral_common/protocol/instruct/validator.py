@@ -280,9 +280,9 @@ class MistralRequestValidator(Generic[UserMessageType, AssistantMessageType, Too
     ) -> None:
         r"""Validate content chunk types and loaded tokenizer capabilities.
 
-        Checks version-allowed chunk types first, then rejects chunks whose
-        required encoder config or special tokens are absent from the loaded
-        tokenizer.
+        Checks each chunk in order, raising immediately on the first disallowed
+        chunk type or chunk whose required encoder config or special tokens are
+        absent from the loaded tokenizer.
 
         Args:
             content: Content to validate. If not a list, returns immediately.
@@ -293,16 +293,15 @@ class MistralRequestValidator(Generic[UserMessageType, AssistantMessageType, Too
 
         Raises:
             MistralCommonException: The role's `Invalid*` exception if `content`
-                contains disallowed chunk types or chunks unsupported by the
+                contains a disallowed chunk type or a chunk unsupported by the
                 loaded tokenizer's capabilities.
         """
         if not isinstance(content, list):
             return
         exception_cls = _ROLE_EXCEPTION_CLS[role]
-        invalid = sorted({type(chunk).__name__ for chunk in content if not isinstance(chunk, allowed)})
-        if invalid:
-            raise exception_cls(f"Unexpected content chunk types in {role} message: {invalid}")
         for chunk in content:
+            if not isinstance(chunk, allowed):
+                raise exception_cls(f"Unexpected content chunk type in {role} message: {type(chunk).__name__}")
             if self._image_config is None and isinstance(chunk, (ImageChunk, ImageURLChunk)):
                 raise exception_cls(
                     f"Image chunks in {role} message are not supported by this tokenizer: "
