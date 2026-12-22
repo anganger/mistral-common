@@ -14,6 +14,7 @@ message/request construction.
 import copy
 import pickle
 import re
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -1726,79 +1727,66 @@ def _dummy_audio_config() -> AudioConfig:
     )
 
 
+_V3_AND_LATER_VERSIONS = [version for version in _ALL_VERSIONS if version >= TokenizerVersion.v3]
+
+_MEDIA_CAPABILITY_SPECS: list[
+    tuple[list[TokenizerVersion], Callable[[list[Any]], _Messages], tuple[str, ...], str, type[Exception], str]
+] = [
+    (_V3_AND_LATER_VERSIONS, _user_convo, ("image", "image_url"), "image", InvalidUserMessageException, "user"),
+    ([TokenizerVersion.v15], _tool_convo, ("image", "image_url"), "image", InvalidToolMessageException, "tool"),
+    (_V7_AND_LATER_VERSIONS, _user_convo, ("audio", "audio_url"), "audio", InvalidUserMessageException, "user"),
+    (_V7_AND_LATER_VERSIONS, _system_convo, ("audio",), "audio", InvalidSystemPromptException, "system"),
+    ([TokenizerVersion.v15], _tool_convo, ("audio", "audio_url"), "audio", InvalidToolMessageException, "tool"),
+]
+_MEDIA_CAPABILITY_CASES = [
+    pytest.param(version, convo, chunk_name, media, exc_cls, role, id=f"{version.value}-{role}-{chunk_name}")
+    for versions, convo, chunk_names, media, exc_cls, role in _MEDIA_CAPABILITY_SPECS
+    for version in versions
+    for chunk_name in chunk_names
+]
+
+
 class TestTokenizerCapabilityValidation:
     r"""Capability-aware validation when `image_config`, `audio_config`, and `special_tokens` are supplied."""
 
-    @pytest.mark.parametrize("version", [v for v in _ALL_VERSIONS if v >= TokenizerVersion.v3], ids=lambda v: v.value)
+    @pytest.mark.parametrize(
+        ("version", "convo_builder", "chunk_name", "media_kind", "exc_cls", "role"),
+        _MEDIA_CAPABILITY_CASES,
+    )
     @pytest.mark.parametrize("mode", list(ValidationMode))
-    @pytest.mark.parametrize("chunk_name", ["image", "image_url"])
-    def test_user_image_chunks_require_image_config_when_explicitly_none(
-        self, version: TokenizerVersion, mode: ValidationMode, chunk_name: str
+    def test_media_chunks_require_config_when_explicitly_none(
+        self,
+        version: TokenizerVersion,
+        convo_builder: Callable[[list[Any]], _Messages],
+        chunk_name: str,
+        media_kind: str,
+        exc_cls: type[Exception],
+        role: str,
+        mode: ValidationMode,
     ) -> None:
-        messages = _end_for_mode(mode, _user_convo(get_content_chunks((chunk_name,))))
+        messages = _end_for_mode(mode, convo_builder(get_content_chunks((chunk_name,))))
+        expected_match = rf"{media_kind.capitalize()} chunks in {role} message are not supported"
 
-        # Omitted (permissive) and explicit ImageConfig both accept.
+        # Omitted (permissive) and explicit config both accept; explicit None rejects with the role's typed exception.
         get_validator(version, mode).validate_messages(messages)
-        get_validator(version, mode, image_config=_dummy_image_config()).validate_messages(messages)
+        if media_kind == "image":
+            get_validator(version, mode, image_config=_dummy_image_config()).validate_messages(messages)
+            with pytest.raises(exc_cls, match=expected_match):
+                get_validator(version, mode, image_config=None).validate_messages(messages)
+        else:
+            get_validator(version, mode, audio_config=_dummy_audio_config()).validate_messages(messages)
+            with pytest.raises(exc_cls, match=expected_match):
+                get_validator(version, mode, audio_config=None).validate_messages(messages)
 
-        # Explicit None rejects with InvalidUserMessageException.
-        with pytest.raises(InvalidUserMessageException, match=r"Image chunks in user message are not supported"):
-            get_validator(version, mode, image_config=None).validate_messages(messages)
-
-    @pytest.mark.parametrize("mode", list(ValidationMode))
-    @pytest.mark.parametrize("chunk_name", ["image", "image_url"])
-    def test_v15_tool_image_chunks_require_image_config_when_explicitly_none(
-        self, mode: ValidationMode, chunk_name: str
-    ) -> None:
-        messages = _end_for_mode(mode, _tool_convo(get_content_chunks((chunk_name,))))
-
-        get_validator(TokenizerVersion.v15, mode).validate_messages(messages)
-        get_validator(TokenizerVersion.v15, mode, image_config=_dummy_image_config()).validate_messages(messages)
-
-        with pytest.raises(InvalidToolMessageException, match=r"Image chunks in tool message are not supported"):
-            get_validator(TokenizerVersion.v15, mode, image_config=None).validate_messages(messages)
-
-    @pytest.mark.parametrize("version", _V7_AND_LATER_VERSIONS, ids=lambda v: v.value)
-    @pytest.mark.parametrize("mode", list(ValidationMode))
-    @pytest.mark.parametrize("chunk_name", ["audio", "audio_url"])
-    def test_user_audio_chunks_require_audio_config_when_explicitly_none(
-        self, version: TokenizerVersion, mode: ValidationMode, chunk_name: str
-    ) -> None:
-        messages = _end_for_mode(mode, _user_convo(get_content_chunks((chunk_name,))))
-
-        get_validator(version, mode).validate_messages(messages)
-        get_validator(version, mode, audio_config=_dummy_audio_config()).validate_messages(messages)
-
-        with pytest.raises(InvalidUserMessageException, match=r"Audio chunks in user message are not supported"):
-            get_validator(version, mode, audio_config=None).validate_messages(messages)
-
-    @pytest.mark.parametrize("version", _V7_AND_LATER_VERSIONS, ids=lambda v: v.value)
-    @pytest.mark.parametrize("mode", list(ValidationMode))
-    def test_system_audio_chunks_require_audio_config_when_explicitly_none(
-        self, version: TokenizerVersion, mode: ValidationMode
-    ) -> None:
-        messages = _end_for_mode(mode, _system_convo(get_content_chunks(("audio",))))
-
-        get_validator(version, mode).validate_messages(messages)
-        get_validator(version, mode, audio_config=_dummy_audio_config()).validate_messages(messages)
-
-        with pytest.raises(InvalidSystemPromptException, match=r"Audio chunks in system message are not supported"):
-            get_validator(version, mode, audio_config=None).validate_messages(messages)
-
-    @pytest.mark.parametrize("mode", list(ValidationMode))
-    @pytest.mark.parametrize("chunk_name", ["audio", "audio_url"])
-    def test_v15_tool_audio_chunks_require_audio_config_when_explicitly_none(
-        self, mode: ValidationMode, chunk_name: str
-    ) -> None:
-        messages = _end_for_mode(mode, _tool_convo(get_content_chunks((chunk_name,))))
-
-        get_validator(TokenizerVersion.v15, mode).validate_messages(messages)
-        get_validator(TokenizerVersion.v15, mode, audio_config=_dummy_audio_config()).validate_messages(messages)
-
-        with pytest.raises(InvalidToolMessageException, match=r"Audio chunks in tool message are not supported"):
-            get_validator(TokenizerVersion.v15, mode, audio_config=None).validate_messages(messages)
-
-    @pytest.mark.parametrize("version", _POST_V13_VERSIONS, ids=lambda v: v.value)
+    @pytest.mark.parametrize(
+        ("version", "convo_builder", "exc_cls", "role"),
+        [
+            (TokenizerVersion.v13, _assistant_convo, InvalidAssistantMessageException, "assistant"),
+            (TokenizerVersion.v15, _assistant_convo, InvalidAssistantMessageException, "assistant"),
+            (TokenizerVersion.v13, _system_convo, InvalidSystemPromptException, "system"),
+        ],
+        ids=["v13-assistant", "v15-assistant", "v13-system"],
+    )
     @pytest.mark.parametrize("mode", list(ValidationMode))
     @pytest.mark.parametrize(
         "missing_tokens",
@@ -1809,10 +1797,16 @@ class TestTokenizerCapabilityValidation:
         ],
         ids=["none", "missing-end-think", "missing-begin-think"],
     )
-    def test_assistant_think_chunks_require_think_special_tokens(
-        self, version: TokenizerVersion, mode: ValidationMode, missing_tokens: frozenset[SpecialTokens]
+    def test_think_chunks_require_think_special_tokens(
+        self,
+        version: TokenizerVersion,
+        convo_builder: Callable[[list[Any]], _Messages],
+        exc_cls: type[Exception],
+        role: str,
+        mode: ValidationMode,
+        missing_tokens: frozenset[SpecialTokens],
     ) -> None:
-        messages = _end_for_mode(mode, _assistant_convo([ThinkChunk(thinking="plan")]))
+        messages = _end_for_mode(mode, convo_builder([ThinkChunk(thinking="plan")]))
 
         # Permissive when special_tokens is omitted, and accepted when both think tokens are present.
         get_validator(version, mode).validate_messages(messages)
@@ -1820,35 +1814,10 @@ class TestTokenizerCapabilityValidation:
             version, mode, special_tokens=frozenset({SpecialTokens.begin_think, SpecialTokens.end_think})
         ).validate_messages(messages)
 
-        with pytest.raises(InvalidAssistantMessageException, match=r"Thinking chunks in assistant message"):
+        with pytest.raises(exc_cls, match=rf"Thinking chunks in {role} message"):
             get_validator(version, mode, special_tokens=missing_tokens).validate_messages(messages)
 
-    @pytest.mark.parametrize("mode", list(ValidationMode))
-    @pytest.mark.parametrize(
-        "missing_tokens",
-        [
-            frozenset(),
-            frozenset({SpecialTokens.begin_think}),
-            frozenset({SpecialTokens.end_think}),
-        ],
-        ids=["none", "missing-end-think", "missing-begin-think"],
-    )
-    def test_v13_system_think_chunks_require_think_special_tokens(
-        self, mode: ValidationMode, missing_tokens: frozenset[SpecialTokens]
-    ) -> None:
-        messages = _end_for_mode(mode, _system_convo([ThinkChunk(thinking="plan")]))
-
-        get_validator(TokenizerVersion.v13, mode).validate_messages(messages)
-        get_validator(
-            TokenizerVersion.v13,
-            mode,
-            special_tokens=frozenset({SpecialTokens.begin_think, SpecialTokens.end_think}),
-        ).validate_messages(messages)
-
-        with pytest.raises(InvalidSystemPromptException, match=r"Thinking chunks in system message"):
-            get_validator(TokenizerVersion.v13, mode, special_tokens=missing_tokens).validate_messages(messages)
-
-    @pytest.mark.parametrize("version", [v for v in _ALL_VERSIONS if v >= TokenizerVersion.v3], ids=lambda v: v.value)
+    @pytest.mark.parametrize("version", _V3_AND_LATER_VERSIONS, ids=lambda v: v.value)
     @pytest.mark.parametrize("mode", list(ValidationMode))
     @pytest.mark.parametrize(
         "missing_tokens",

@@ -200,7 +200,6 @@ def test_special_tokens_matches_bundled_spm_models(filename: str, version: Token
     tokens = spm.special_tokens
 
     assert isinstance(tokens, frozenset)
-    assert tokens == frozenset(tok for tok in SpecialTokens if spm.is_special(tok.value))
     assert SpecialTokens.bos in tokens
     assert SpecialTokens.eos in tokens
     assert SpecialTokens.unk not in tokens

@@ -911,104 +911,114 @@ def test_encode_chat_completion_audio_placeholder_skips_io_and_decoding() -> Non
     assert text == "<s>[INST][AUDIO]a[AUDIO][AUDIO][/INST]c</s>[INST]b[AUDIO][/INST]"
 
 
-@pytest.mark.parametrize("media_encoding_policy", list(MediaEncodingPolicy))
-@pytest.mark.parametrize(
-    "chunk",
-    [
-        pytest.param(ImageChunk(image=Image.new("RGB", (16, 16), "red")), id="image-chunk"),
-        pytest.param(ImageURLChunk(image_url=ImageURL(url="https://nonexistent.invalid/img.png")), id="image-url"),
-    ],
-)
-@pytest.mark.usefixtures("forbid_media_io")
-def test_text_only_tokenizer_rejects_image_chunks_with_typed_exception(
-    media_encoding_policy: MediaEncodingPolicy,
-    chunk: ImageChunk | ImageURLChunk,
-) -> None:
-    r"""Reject image chunks on a text-only tokenizer with `InvalidUserMessageException` before media I/O."""
-    tokenizer = MistralTokenizer.v3(is_tekken=True, is_mm=False)
-    request: ChatCompletionRequest = ChatCompletionRequest(messages=[UserMessage(content=[chunk])])
-
-    with pytest.raises(InvalidUserMessageException, match=r"Image chunks in user message are not supported"):
-        tokenizer.encode_chat_completion(request=request, media_encoding_policy=media_encoding_policy)
+_DUMMY_IMAGE_CHUNK = ImageChunk(image=Image.new("RGB", (16, 16), "red"))
+_DUMMY_IMAGE_URL_CHUNK = ImageURLChunk(image_url=ImageURL(url="https://nonexistent.invalid/img.png"))
+_DUMMY_AUDIO_CHUNK = AudioChunk(input_audio=b"not-valid-audio-bytes")
+_DUMMY_AUDIO_URL_CHUNK = AudioURLChunk(audio_url=AudioURL(url="https://nonexistent.invalid/clip.wav"))
 
 
 @pytest.mark.parametrize("media_encoding_policy", list(MediaEncodingPolicy))
 @pytest.mark.parametrize(
-    "chunk",
+    ("tokenizer_factory", "chunk", "expected_match"),
     [
-        pytest.param(AudioChunk(input_audio=b"not-valid-audio-bytes"), id="audio-chunk"),
-        pytest.param(AudioURLChunk(audio_url=AudioURL(url="https://nonexistent.invalid/clip.wav")), id="audio-url"),
+        (lambda: MistralTokenizer.v3(is_tekken=True, is_mm=False), _DUMMY_IMAGE_CHUNK, r"Image chunks in user message"),
+        (
+            lambda: MistralTokenizer.v3(is_tekken=True, is_mm=False),
+            _DUMMY_IMAGE_URL_CHUNK,
+            r"Image chunks in user message",
+        ),
+        (lambda: MistralTokenizer.v7(is_mm=False), _DUMMY_AUDIO_CHUNK, r"Audio chunks in user message"),
+        (lambda: MistralTokenizer.v7(is_mm=False), _DUMMY_AUDIO_URL_CHUNK, r"Audio chunks in user message"),
     ],
+    ids=["image-chunk", "image-url", "audio-chunk", "audio-url"],
 )
 @pytest.mark.usefixtures("forbid_media_io")
-def test_text_only_tokenizer_rejects_audio_chunks_with_typed_exception(
+def test_text_only_tokenizer_rejects_user_media_chunks_with_typed_exception(
     media_encoding_policy: MediaEncodingPolicy,
-    chunk: AudioChunk | AudioURLChunk,
-) -> None:
-    r"""Reject audio chunks on a text-only v7+ tokenizer with `InvalidUserMessageException` before media I/O."""
-    tokenizer = MistralTokenizer.v7(is_mm=False)
-    request: ChatCompletionRequest = ChatCompletionRequest(messages=[UserMessage(content=[chunk])])
-
-    with pytest.raises(InvalidUserMessageException, match=r"Audio chunks in user message are not supported"):
-        tokenizer.encode_chat_completion(request=request, media_encoding_policy=media_encoding_policy)
-
-
-@pytest.mark.usefixtures("forbid_media_io")
-def test_text_only_tokenizer_rejects_system_audio_chunk_with_typed_exception(tmp_path: Path) -> None:
-    r"""Reject audio chunks in system messages on a text-only tokenizer with `InvalidSystemPromptException`."""
-    path = _write_tekken_file(directory=tmp_path, file_name="tekken_v13.json", version=TokenizerVersion.v13)
-    tokenizer = MistralTokenizer.from_file(tokenizer_filename=path)
-    request: ChatCompletionRequest = ChatCompletionRequest(
-        messages=[SystemMessage(content=[AudioChunk(input_audio=b"not-valid-audio-bytes")]), UserMessage(content="a")]
-    )
-
-    with pytest.raises(InvalidSystemPromptException, match=r"Audio chunks in system message are not supported"):
-        tokenizer.encode_chat_completion(request=request, media_encoding_policy=MediaEncodingPolicy.TOKENIZED)
-
-
-@pytest.mark.parametrize(
-    ("chunk", "expected_match"),
-    [
-        pytest.param(
-            ImageChunk(image=Image.new("RGB", (16, 16), "red")),
-            r"Image chunks in tool message are not supported",
-            id="image-chunk",
-        ),
-        pytest.param(
-            ImageURLChunk(image_url=ImageURL(url="https://nonexistent.invalid/img.png")),
-            r"Image chunks in tool message are not supported",
-            id="image-url",
-        ),
-        pytest.param(
-            AudioChunk(input_audio=b"not-valid-audio-bytes"),
-            r"Audio chunks in tool message are not supported",
-            id="audio-chunk",
-        ),
-        pytest.param(
-            AudioURLChunk(audio_url=AudioURL(url="https://nonexistent.invalid/clip.wav")),
-            r"Audio chunks in tool message are not supported",
-            id="audio-url",
-        ),
-    ],
-)
-@pytest.mark.usefixtures("forbid_media_io")
-def test_text_only_v15_rejects_media_in_tool_message_with_typed_exception(
-    tmp_path: Path,
+    tokenizer_factory: Callable[[], MistralTokenizer],
     chunk: ImageChunk | ImageURLChunk | AudioChunk | AudioURLChunk,
     expected_match: str,
 ) -> None:
-    r"""Reject image/audio chunks in v15 tool messages on a text-only tokenizer with `InvalidToolMessageException`."""
-    path = _write_tekken_file(directory=tmp_path, file_name="tekken_v15.json", version=TokenizerVersion.v15)
+    r"""Reject image/audio user chunks on a text-only tokenizer with `InvalidUserMessageException` before media I/O."""
+    tokenizer = tokenizer_factory()
+    request: ChatCompletionRequest = ChatCompletionRequest(messages=[UserMessage(content=[chunk])])
+
+    with pytest.raises(InvalidUserMessageException, match=expected_match):
+        tokenizer.encode_chat_completion(request=request, media_encoding_policy=media_encoding_policy)
+
+
+@pytest.mark.parametrize(
+    ("version", "role", "chunk", "exc_cls", "expected_match"),
+    [
+        (
+            TokenizerVersion.v13,
+            "system",
+            _DUMMY_AUDIO_CHUNK,
+            InvalidSystemPromptException,
+            r"Audio chunks in system message",
+        ),
+        (
+            TokenizerVersion.v15,
+            "tool",
+            _DUMMY_IMAGE_CHUNK,
+            InvalidToolMessageException,
+            r"Image chunks in tool message",
+        ),
+        (
+            TokenizerVersion.v15,
+            "tool",
+            _DUMMY_IMAGE_URL_CHUNK,
+            InvalidToolMessageException,
+            r"Image chunks in tool message",
+        ),
+        (
+            TokenizerVersion.v15,
+            "tool",
+            _DUMMY_AUDIO_CHUNK,
+            InvalidToolMessageException,
+            r"Audio chunks in tool message",
+        ),
+        (
+            TokenizerVersion.v15,
+            "tool",
+            _DUMMY_AUDIO_URL_CHUNK,
+            InvalidToolMessageException,
+            r"Audio chunks in tool message",
+        ),
+    ],
+    ids=[
+        "v13-system-audio",
+        "v15-tool-image-chunk",
+        "v15-tool-image-url",
+        "v15-tool-audio-chunk",
+        "v15-tool-audio-url",
+    ],
+)
+@pytest.mark.usefixtures("forbid_media_io")
+def test_text_only_tekken_rejects_non_user_media_with_typed_exception(
+    tmp_path: Path,
+    version: TokenizerVersion,
+    role: str,
+    chunk: ImageChunk | ImageURLChunk | AudioChunk | AudioURLChunk,
+    exc_cls: type[Exception],
+    expected_match: str,
+) -> None:
+    r"""Reject image/audio chunks in system/tool messages on text-only Tekken tokenizers with typed exceptions."""
+    path = _write_tekken_file(directory=tmp_path, file_name=f"tekken_{version.value}.json", version=version)
     tokenizer = MistralTokenizer.from_file(tokenizer_filename=path)
-    request: ChatCompletionRequest = ChatCompletionRequest(
-        messages=[
+    messages: list[ChatMessage]
+    if role == "system":
+        assert isinstance(chunk, AudioChunk)
+        messages = [SystemMessage(content=[chunk]), UserMessage(content="a")]
+    else:
+        messages = [
             UserMessage(content="a"),
             AssistantMessage(tool_calls=[_tool_call("call12345")]),
             ToolMessage(content=[chunk], tool_call_id="call12345"),
         ]
-    )
+    request: ChatCompletionRequest = ChatCompletionRequest(messages=messages)
 
-    with pytest.raises(InvalidToolMessageException, match=expected_match):
+    with pytest.raises(exc_cls, match=expected_match):
         tokenizer.encode_chat_completion(request=request, media_encoding_policy=MediaEncodingPolicy.TOKENIZED)
 
 

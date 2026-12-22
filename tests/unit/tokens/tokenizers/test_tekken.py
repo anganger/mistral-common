@@ -895,11 +895,12 @@ def test_special_tokens_returns_known_enum_members(tekkenizer: Tekkenizer) -> No
     assert SpecialTokens.end_think not in tokens
 
     # Custom/non-enum special tokens and filler tokens are excluded; added known tokens are included.
+    base = deprecated_special_tokens()
     custom_special_tokens = [
-        *deprecated_special_tokens(),
-        SpecialTokenInfo(rank=len(deprecated_special_tokens()), token_str=SpecialTokens.begin_think, is_control=True),
-        SpecialTokenInfo(rank=len(deprecated_special_tokens()) + 1, token_str=SpecialTokens.end_think, is_control=True),
-        SpecialTokenInfo(rank=len(deprecated_special_tokens()) + 2, token_str="[CUSTOM_TOKEN]", is_control=True),
+        *base,
+        SpecialTokenInfo(rank=len(base), token_str=SpecialTokens.begin_think, is_control=True),
+        SpecialTokenInfo(rank=len(base) + 1, token_str=SpecialTokens.end_think, is_control=True),
+        SpecialTokenInfo(rank=len(base) + 2, token_str="[CUSTOM_TOKEN]", is_control=True),
     ]
     custom_tok = Tekkenizer(
         vocab=quick_vocab([]),
