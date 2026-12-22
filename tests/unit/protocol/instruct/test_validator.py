@@ -2,7 +2,7 @@ r"""Unit tests for `mistral_common.protocol.instruct.validator`.
 
 Migrated from the legacy `tests/validation/` modules and parametrized across
 every supported tokenizer version: each behavior is proven through
-`get_validator(version, mode)` on all of v1, v2, v3, v7, v11, v13 and v15, with
+`_make_validator(version, mode)` on all of v1, v2, v3, v7, v11, v13 and v15, with
 the per-version expectation derived from the documented validator dispatch
 (base for v1/v2, V3 for v3, V5 for v7, V11 for v11, V13 for v13, V15 for v15).
 
@@ -11,8 +11,6 @@ rejection always comes from the validator rule under test and never from
 message/request construction.
 """
 
-import copy
-import pickle
 import re
 from collections.abc import Callable
 from typing import Any
@@ -171,24 +169,51 @@ def version(request: pytest.FixtureRequest) -> TokenizerVersion:
     return param
 
 
+def _dummy_image_config() -> ImageConfig:
+    return ImageConfig(image_patch_size=14, max_image_size=1024)
+
+
+def _dummy_audio_config() -> AudioConfig:
+    return AudioConfig(
+        sampling_rate=16_000,
+        frame_rate=12.5,
+        encoding_config=AudioSpectrogramConfig(num_mel_bins=128, hop_length=160, window_size=400),
+    )
+
+
+def _make_validator(version: TokenizerVersion, mode: ValidationMode) -> MistralRequestValidator:
+    return get_validator(
+        version=version,
+        mode=mode,
+        image_config=_dummy_image_config(),
+        audio_config=_dummy_audio_config(),
+        special_tokens=frozenset(SpecialTokens),
+    )
+
+
 @pytest.fixture
 def validator_serving(version: TokenizerVersion) -> MistralRequestValidator:
-    return get_validator(version, ValidationMode.serving)
+    return _make_validator(version=version, mode=ValidationMode.serving)
 
 
 @pytest.fixture
 def validator_finetuning(version: TokenizerVersion) -> MistralRequestValidator:
-    return get_validator(version, ValidationMode.finetuning)
+    return _make_validator(version=version, mode=ValidationMode.finetuning)
 
 
 @pytest.fixture
 def validator_agnostic(version: TokenizerVersion) -> MistralRequestValidator:
-    return get_validator(version, ValidationMode.agnostic)
+    return _make_validator(version=version, mode=ValidationMode.agnostic)
 
 
 @pytest.fixture
 def validator_v15() -> MistralRequestValidatorV15:
-    return MistralRequestValidatorV15(ValidationMode.serving)
+    return MistralRequestValidatorV15(
+        ValidationMode.serving,
+        image_config=_dummy_image_config(),
+        audio_config=_dummy_audio_config(),
+        special_tokens=frozenset(SpecialTokens),
+    )
 
 
 @pytest.fixture(
@@ -328,7 +353,7 @@ class TestChatStructureAcrossVersions:
     def test_rejects_non_instruct_request(
         self, version: TokenizerVersion, invalid_request: Any, expected_type: str
     ) -> None:
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         with pytest.raises(
             InvalidRequestException,
             match=rf"expects a normalized InstructRequest, got {expected_type}\.",
@@ -554,7 +579,7 @@ class TestChunkPolicyAcrossVersions:
         ids=_chunk_policy_ids(_chunk_policy_rows("user")),
     )
     def test_user_chunk_policy(self, version: TokenizerVersion, chunk_name: str, allowed: bool) -> None:
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         request = build_user_content_request(content=get_content_chunks((chunk_name,)))
         if allowed:
             validator.validate_messages(request.messages)
@@ -568,7 +593,7 @@ class TestChunkPolicyAcrossVersions:
         ids=_chunk_policy_ids(_chunk_policy_rows("system")),
     )
     def test_system_chunk_policy(self, version: TokenizerVersion, chunk_name: str, allowed: bool) -> None:
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         if allowed:
             validator.validate_messages(_system_convo(get_content_chunks((chunk_name,))))
         else:
@@ -581,7 +606,7 @@ class TestChunkPolicyAcrossVersions:
         ids=_chunk_policy_ids(_chunk_policy_rows("assistant")),
     )
     def test_assistant_chunk_policy(self, version: TokenizerVersion, chunk_name: str, allowed: bool) -> None:
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         if allowed:
             validator.validate_messages(_assistant_convo(get_content_chunks((chunk_name,))))
         else:
@@ -597,7 +622,7 @@ class TestChunkPolicyAcrossVersions:
     )
     def test_tool_chunk_policy(self, version: TokenizerVersion, chunk_name: str, allowed: bool) -> None:
         # "think" is rejected at the Pydantic model level (ToolMessage construction), not by the validator.
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         if allowed:
             validator.validate_messages(_tool_convo(get_content_chunks((chunk_name,))))
         else:
@@ -612,7 +637,7 @@ class TestChunkPolicyAcrossVersions:
         ],
     )
     def test_reports_sorted_unique_invalid_chunk_types(self, version: TokenizerVersion, match: str | None) -> None:
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         chunks = get_content_chunks(("audio", "image_url"))
         if match is None:
             validator.validate_messages(_user_convo(chunks))
@@ -625,7 +650,7 @@ class TestChunkPolicyAcrossVersions:
         self, version: TokenizerVersion, audio_content_chunk: AudioChunk | AudioURLChunk
     ) -> None:
         # V5 (selected by v7) and V11 (selected by v11) forbid system+audio.
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         messages = [
             SystemMessage(content="This is a system prompt"),
             UserMessage(content=[audio_content_chunk]),
@@ -643,7 +668,7 @@ class TestChunkPolicyAcrossVersions:
     def test_system_prompt_with_audio_allowed_post_v13(
         self, version: TokenizerVersion, audio_content_chunk: AudioChunk | AudioURLChunk
     ) -> None:
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         validator.validate_messages(
             messages=[
                 SystemMessage(content="This is a system prompt"),
@@ -656,7 +681,7 @@ class TestChunkPolicyAcrossVersions:
         self, version: TokenizerVersion, audio_content_chunk: AudioChunk | AudioURLChunk
     ) -> None:
         # Pre-v7 user messages reject audio chunks before any system/audio rule.
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         with pytest.raises(InvalidUserMessageException, match="Unexpected content chunk types in user message"):
             validator.validate_messages(
                 messages=[
@@ -669,7 +694,7 @@ class TestChunkPolicyAcrossVersions:
     def test_audio_without_system_prompt_allowed_v7_and_later(
         self, version: TokenizerVersion, audio_content_chunk: AudioChunk | AudioURLChunk
     ) -> None:
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         validator.validate_messages(
             messages=[
                 UserMessage(content=[audio_content_chunk]),
@@ -681,7 +706,7 @@ class TestChunkPolicyAcrossVersions:
     def test_audio_without_system_prompt_rejected_pre_v7(
         self, version: TokenizerVersion, audio_content_chunk: AudioChunk | AudioURLChunk
     ) -> None:
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         with pytest.raises(InvalidUserMessageException, match="Unexpected content chunk types in user message"):
             validator.validate_messages(
                 messages=[
@@ -754,7 +779,7 @@ class TestToolCallIdPolicyAcrossVersionsAndModes:
         elif mode == ValidationMode.test:
             messages.append(UserMessage(content="continue"))
 
-        validator = get_validator(version, mode)
+        validator = _make_validator(version, mode)
         match = self._expected_rejection(version, mode, variant)
         if match is None:
             validator.validate_request(InstructRequest(messages=messages))
@@ -778,7 +803,7 @@ class TestToolCallIdPolicyAcrossVersionsAndModes:
         match: str | None,
     ) -> None:
         message = _tool_message_for_variant(variant)
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         if exc_type is None:
             validator._validate_tool_message(message)
         else:
@@ -788,7 +813,7 @@ class TestToolCallIdPolicyAcrossVersionsAndModes:
     @pytest.mark.parametrize("version", _V3_UP_TO_V11_VERSIONS, ids=lambda v: v.value)
     def test_tool_call_id_re_match_trailing_newline(self, version: TokenizerVersion) -> None:
         r"""Pin `re.match` semantics for `_TOOL_CALL_ID_REGEX`: one trailing newline matches `$`."""
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         valid_id = "abcDEF123\n"
         validator._validate_assistant_message(
             AssistantMessage(
@@ -848,12 +873,12 @@ class TestToolNamePolicyAcrossVersionsAndModes:
 
     @pytest.mark.parametrize(("case_id", "name"), _VALID_NAMES, ids=[case_id for case_id, _ in _VALID_NAMES])
     def test_valid_tool_names(self, case_id: str, name: str) -> None:
-        MistralRequestValidator(ValidationMode.serving)._validate_tools(tools=[self._make_tool(name)])
+        _make_validator(TokenizerVersion.v1, ValidationMode.serving)._validate_tools(tools=[self._make_tool(name)])
 
     @pytest.mark.parametrize(("case_id", "name"), _INVALID_NAMES, ids=[case_id for case_id, _ in _INVALID_NAMES])
     def test_invalid_tool_names(self, case_id: str, name: str) -> None:
         with pytest.raises(InvalidToolException) as exc_info:
-            MistralRequestValidator(ValidationMode.serving)._validate_tools(tools=[self._make_tool(name)])
+            _make_validator(TokenizerVersion.v1, ValidationMode.serving)._validate_tools(tools=[self._make_tool(name)])
         assert str(exc_info.value) == self._EXPECTED_INVALID_NAME_MSG
         if name:
             assert name not in str(exc_info.value)
@@ -862,7 +887,7 @@ class TestToolNamePolicyAcrossVersionsAndModes:
     @pytest.mark.parametrize("mode", list(ValidationMode))
     def test_tool_declaration_name_policy(self, version: TokenizerVersion, mode: ValidationMode) -> None:
         r"""Tool declarations validate `Function.name` on every version and mode, including v13+ serving."""
-        validator = get_validator(version, mode)
+        validator = _make_validator(version, mode)
         validator._validate_tools(tools=[self._make_tool("mcp.get_weather")])
         with pytest.raises(InvalidToolException) as exc_info:
             validator._validate_tools(tools=[self._make_tool("foo..bar")])
@@ -872,7 +897,7 @@ class TestToolNamePolicyAcrossVersionsAndModes:
     @pytest.mark.parametrize("mode", list(ValidationMode))
     def test_function_call_invalid_name_policy(self, version: TokenizerVersion, mode: ValidationMode) -> None:
         r"""Pre-v13 rejects invalid `FunctionCall.name` in all modes; v13+ only in finetuning mode."""
-        validator = get_validator(version, mode)
+        validator = _make_validator(version, mode)
 
         def _make_messages(name: str) -> list[ChatMessage]:
             messages: list[ChatMessage] = [
@@ -899,7 +924,7 @@ class TestToolNamePolicyAcrossVersionsAndModes:
     @pytest.mark.parametrize("mode", list(ValidationMode))
     def test_tool_message_invalid_name_policy(self, version: TokenizerVersion, mode: ValidationMode) -> None:
         r"""Pre-v13 rejects invalid `ToolMessage.name` in all modes; v13+ skips name but still checks `tool_call_id`."""
-        validator = get_validator(version, mode)
+        validator = _make_validator(version, mode)
         validator._validate_tool_message(ToolMessage(name="mcp.get_weather", content="{}", tool_call_id="AbCd56789"))
         invalid_name_msg = ToolMessage(name="foo..bar", content="{}", tool_call_id="AbCd56789")
         if version < TokenizerVersion.v13:
@@ -928,7 +953,7 @@ class TestServingMessagePolicyAcrossVersions:
 
     @pytest.mark.parametrize("version", _PRE_V7_VERSIONS, ids=lambda v: v.value)
     def test_content_and_tool_calls_rejected_pre_v7(self, version: TokenizerVersion) -> None:
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         with pytest.raises(
             InvalidAssistantMessageException,
             match=r"Assistant message must have either content or tool_calls, but not both.",
@@ -938,7 +963,7 @@ class TestServingMessagePolicyAcrossVersions:
     @pytest.mark.parametrize("version", _V7_AND_LATER_VERSIONS, ids=lambda v: v.value)
     def test_content_and_tool_calls_allowed_v7_and_later(self, version: TokenizerVersion) -> None:
         # V5+ allows content and tool calls together.
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         validator._validate_assistant_message(self._assistant_content_and_tool_calls())
 
     @pytest.mark.parametrize("content,tool_calls", [("", None), (None, None), ("", []), (None, [])])
@@ -946,7 +971,7 @@ class TestServingMessagePolicyAcrossVersions:
     def test_no_content_and_no_tool_calls_rejected_pre_v7(
         self, version: TokenizerVersion, content: str | None, tool_calls: list | None
     ) -> None:
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         message = AssistantMessage(role=Roles.assistant, content=content, tool_calls=tool_calls)
         with pytest.raises(
             InvalidAssistantMessageException,
@@ -960,7 +985,7 @@ class TestServingMessagePolicyAcrossVersions:
         self, version: TokenizerVersion, content: str | None, tool_calls: list | None
     ) -> None:
         # V5+ allows content and tool calls together, but still rejects neither.
-        validator = get_validator(version, ValidationMode.serving)
+        validator = _make_validator(version, ValidationMode.serving)
         message = AssistantMessage(role=Roles.assistant, content=content, tool_calls=tool_calls)
         with pytest.raises(
             InvalidAssistantMessageException,
@@ -1389,7 +1414,7 @@ class TestAgnosticPolicyAcrossVersions:
 class TestValidateTools:
     @pytest.mark.parametrize("version", _ALL_VERSIONS, ids=lambda v: v.value)
     def test_tool_function_bad_name(self, version: TokenizerVersion) -> None:
-        validator = get_validator(version, ValidationMode.test)
+        validator = _make_validator(version, ValidationMode.test)
         with pytest.raises(InvalidToolException, match=r"must be a-z, A-Z, 0-9"):
             validator._validate_tools(
                 tools=[
@@ -1412,7 +1437,7 @@ class TestValidateTools:
 
     @pytest.mark.parametrize("version", _ALL_VERSIONS, ids=lambda v: v.value)
     def test_tool_function_invalid_schema(self, version: TokenizerVersion) -> None:
-        validator = get_validator(version, ValidationMode.test)
+        validator = _make_validator(version, ValidationMode.test)
         with pytest.raises(
             InvalidToolSchemaException, match=r"^Invalid tool schema: must be a valid Draft 7 JSON Schema\.$"
         ):
@@ -1432,14 +1457,14 @@ class TestValidateTools:
     ],
 )
 def test_get_validator_version_mapping(version: TokenizerVersion, expected_class: type) -> None:
-    validator = get_validator(version, ValidationMode.test)
+    validator = _make_validator(version, ValidationMode.test)
     assert isinstance(validator, expected_class)
     assert validator._mode == ValidationMode.test
 
 
 @pytest.mark.parametrize("mode", list(ValidationMode))
 def test_get_validator_mode_passed_correctly(mode: ValidationMode) -> None:
-    validator = get_validator(TokenizerVersion.v2, mode)
+    validator = _make_validator(TokenizerVersion.v2, mode)
     assert validator._mode == validator.mode == mode
 
 
@@ -1473,7 +1498,7 @@ class TestToolCallPairingFromFirstMessage:
             _PAIRING_NEXT_MESSAGE[mode],
         ]
 
-        get_validator(version, mode).validate_messages(messages)
+        _make_validator(version, mode).validate_messages(messages)
 
     @_PAIRING_PREFIXES
     @pytest.mark.parametrize("mode", [ValidationMode.serving, ValidationMode.finetuning, ValidationMode.agnostic])
@@ -1485,7 +1510,7 @@ class TestToolCallPairingFromFirstMessage:
         with pytest.raises(
             InvalidMessageStructureException, match=r"Not the same number of function calls and responses"
         ):
-            get_validator(version, mode).validate_messages(messages)
+            _make_validator(version, mode).validate_messages(messages)
 
     @pytest.mark.parametrize(
         ("version", "mode"),
@@ -1505,7 +1530,7 @@ class TestToolCallPairingFromFirstMessage:
     ) -> None:
         # Only the exception type is checked: the exact message depends on which structure check runs first.
         with pytest.raises(InvalidMessageStructureException):
-            get_validator(version, mode).validate_messages([_PAIRING_TOOL_RESULT, _PAIRING_NEXT_MESSAGE[mode]])
+            _make_validator(version, mode).validate_messages([_PAIRING_TOOL_RESULT, _PAIRING_NEXT_MESSAGE[mode]])
 
     @pytest.mark.parametrize("tokenizer_file", ["tekken_240718.json", "tekken_240911.json"])
     def test_leading_assistant_tool_call_encodes_in_serving(self, tokenizer_file: str) -> None:
@@ -1538,7 +1563,7 @@ class TestToolCallPairingFromFirstMessage:
 def test_starts_with_tool(
     version: TokenizerVersion, mode: ValidationMode, last_message: UserMessage | AssistantMessage
 ) -> None:
-    validator = get_validator(version=version, mode=mode)
+    validator = _make_validator(version=version, mode=mode)
     with pytest.raises(
         InvalidMessageStructureException, match=r"Conversation must start with a user message or system message"
     ):
@@ -1550,7 +1575,7 @@ def test_starts_with_tool(
 @pytest.mark.parametrize("version", _ALL_VERSIONS, ids=lambda v: v.value)
 @pytest.mark.parametrize("mode", list(ValidationMode))
 def test_system_tool(version: TokenizerVersion, mode: ValidationMode) -> None:
-    validator = get_validator(version=version, mode=mode)
+    validator = _make_validator(version=version, mode=mode)
     last_message: UserMessage | AssistantMessage = UserMessage(content="foo")
     if mode == ValidationMode.finetuning:
         # Fine-tuning checks the last message first, so end with the role it expects.
@@ -1574,7 +1599,7 @@ _NO_CONTENT_NOR_TOOL_CALLS = r"^Assistant message must have either content or to
 def test_rejects_assistant_without_content_nor_tool_calls(
     version: TokenizerVersion, mode: ValidationMode, content: str | list | None, tool_calls: list | None
 ) -> None:
-    validator = get_validator(version, mode)
+    validator = _make_validator(version, mode)
     messages: _Messages = [
         UserMessage(content="a"),
         AssistantMessage(content=content, tool_calls=tool_calls),
@@ -1591,7 +1616,7 @@ def test_rejects_assistant_without_content_nor_tool_calls(
 def test_rejects_prefix_assistant_without_content_nor_tool_calls(
     version: TokenizerVersion, mode: ValidationMode
 ) -> None:
-    validator = get_validator(version, mode)
+    validator = _make_validator(version, mode)
     messages: _Messages = [UserMessage(content="a"), AssistantMessage(content=None, prefix=True)]
     with pytest.raises(InvalidAssistantMessageException, match=_NO_CONTENT_NOR_TOOL_CALLS):
         validator.validate_messages(messages)
@@ -1622,7 +1647,7 @@ def _assert_validate_and_encode_raise(
 ) -> None:
     r"""Both `validate_messages` and `MistralTokenizer.encode_chat_completion` raise the same error."""
     with pytest.raises(expected_exception, match=match):
-        get_validator(version, mode).validate_messages(messages)
+        _make_validator(version, mode).validate_messages(messages)
     tekkenizer = Tekkenizer(
         quick_vocab(),
         get_special_tokens(version),
@@ -1634,7 +1659,7 @@ def _assert_validate_and_encode_raise(
     )
     mistral_tokenizer = MistralTokenizer(
         _INSTRUCT_TOKENIZERS[version](tekkenizer),
-        validator=get_validator(version, mode),
+        validator=_make_validator(version, mode),
         request_normalizer=get_normalizer(version, tekkenizer.model_settings_builder),
     )
     with pytest.raises(expected_exception, match=match):
@@ -1715,18 +1740,6 @@ def test_leading_tool_wins_over_system_prompt_with_audio(
     )
 
 
-def _dummy_image_config() -> ImageConfig:
-    return ImageConfig(image_patch_size=14, max_image_size=1024)
-
-
-def _dummy_audio_config() -> AudioConfig:
-    return AudioConfig(
-        sampling_rate=16_000,
-        frame_rate=12.5,
-        encoding_config=AudioSpectrogramConfig(num_mel_bins=128, hop_length=160, window_size=400),
-    )
-
-
 _V3_AND_LATER_VERSIONS = [version for version in _ALL_VERSIONS if version >= TokenizerVersion.v3]
 
 _MEDIA_CAPABILITY_SPECS: list[
@@ -1747,14 +1760,14 @@ _MEDIA_CAPABILITY_CASES = [
 
 
 class TestTokenizerCapabilityValidation:
-    r"""Capability-aware validation when `image_config`, `audio_config`, and `special_tokens` are supplied."""
+    r"""Capability-aware validation driven by explicit `image_config`, `audio_config`, and `special_tokens`."""
 
     @pytest.mark.parametrize(
         ("version", "convo_builder", "chunk_name", "media_kind", "exc_cls", "role"),
         _MEDIA_CAPABILITY_CASES,
     )
     @pytest.mark.parametrize("mode", list(ValidationMode))
-    def test_media_chunks_require_config_when_explicitly_none(
+    def test_media_chunks_require_config(
         self,
         version: TokenizerVersion,
         convo_builder: Callable[[list[Any]], _Messages],
@@ -1767,16 +1780,38 @@ class TestTokenizerCapabilityValidation:
         messages = _end_for_mode(mode, convo_builder(get_content_chunks((chunk_name,))))
         expected_match = rf"{media_kind.capitalize()} chunks in {role} message are not supported"
 
-        # Omitted (permissive) and explicit config both accept; explicit None rejects with the role's typed exception.
-        get_validator(version, mode).validate_messages(messages)
         if media_kind == "image":
-            get_validator(version, mode, image_config=_dummy_image_config()).validate_messages(messages)
+            get_validator(
+                version,
+                mode,
+                image_config=_dummy_image_config(),
+                audio_config=None,
+                special_tokens=frozenset(),
+            ).validate_messages(messages)
             with pytest.raises(exc_cls, match=expected_match):
-                get_validator(version, mode, image_config=None).validate_messages(messages)
+                get_validator(
+                    version,
+                    mode,
+                    image_config=None,
+                    audio_config=_dummy_audio_config(),
+                    special_tokens=frozenset(),
+                ).validate_messages(messages)
         else:
-            get_validator(version, mode, audio_config=_dummy_audio_config()).validate_messages(messages)
+            get_validator(
+                version,
+                mode,
+                image_config=None,
+                audio_config=_dummy_audio_config(),
+                special_tokens=frozenset(),
+            ).validate_messages(messages)
             with pytest.raises(exc_cls, match=expected_match):
-                get_validator(version, mode, audio_config=None).validate_messages(messages)
+                get_validator(
+                    version,
+                    mode,
+                    image_config=_dummy_image_config(),
+                    audio_config=None,
+                    special_tokens=frozenset(),
+                ).validate_messages(messages)
 
     @pytest.mark.parametrize(
         ("version", "convo_builder", "exc_cls", "role"),
@@ -1808,14 +1843,22 @@ class TestTokenizerCapabilityValidation:
     ) -> None:
         messages = _end_for_mode(mode, convo_builder([ThinkChunk(thinking="plan")]))
 
-        # Permissive when special_tokens is omitted, and accepted when both think tokens are present.
-        get_validator(version, mode).validate_messages(messages)
         get_validator(
-            version, mode, special_tokens=frozenset({SpecialTokens.begin_think, SpecialTokens.end_think})
+            version,
+            mode,
+            image_config=None,
+            audio_config=None,
+            special_tokens=frozenset({SpecialTokens.begin_think, SpecialTokens.end_think}),
         ).validate_messages(messages)
 
         with pytest.raises(exc_cls, match=rf"Thinking chunks in {role} message"):
-            get_validator(version, mode, special_tokens=missing_tokens).validate_messages(messages)
+            get_validator(
+                version,
+                mode,
+                image_config=None,
+                audio_config=None,
+                special_tokens=missing_tokens,
+            ).validate_messages(messages)
 
     @pytest.mark.parametrize("version", _V3_AND_LATER_VERSIONS, ids=lambda v: v.value)
     @pytest.mark.parametrize("mode", list(ValidationMode))
@@ -1833,34 +1876,40 @@ class TestTokenizerCapabilityValidation:
     ) -> None:
         fim_request = FIMRequest(prompt="def f(", suffix="return 1")
 
-        # Permissive when special_tokens is omitted, and accepted when both markers are present.
-        assert get_validator(version, mode).validate_fim_request(fim_request) is fim_request
         assert (
             get_validator(
-                version, mode, special_tokens=frozenset({SpecialTokens.prefix, SpecialTokens.suffix})
+                version,
+                mode,
+                image_config=None,
+                audio_config=None,
+                special_tokens=frozenset({SpecialTokens.prefix, SpecialTokens.suffix}),
             ).validate_fim_request(fim_request)
             is fim_request
         )
 
         with pytest.raises(InvalidRequestException, match=r"FIM is not supported by this tokenizer"):
-            get_validator(version, mode, special_tokens=missing_tokens).validate_fim_request(fim_request)
+            get_validator(
+                version,
+                mode,
+                image_config=None,
+                audio_config=None,
+                special_tokens=missing_tokens,
+            ).validate_fim_request(fim_request)
 
     def test_validate_fim_request_rejects_non_fim_request(self) -> None:
-        validator = get_validator(TokenizerVersion.v3, ValidationMode.serving)
+        validator = _make_validator(TokenizerVersion.v3, ValidationMode.serving)
         with pytest.raises(InvalidRequestException, match=r"validate_fim_request expects a FIMRequest"):
             validator.validate_fim_request("not-a-fim-request")  # type: ignore[arg-type]
 
-    @pytest.mark.parametrize(
-        "round_trip",
-        [lambda v: pickle.loads(pickle.dumps(v)), copy.deepcopy],
-        ids=["pickle", "deepcopy"],
-    )
-    def test_unset_sentinel_survives_pickle_and_deepcopy(self, round_trip: Any) -> None:
-        image_messages = _user_convo(get_content_chunks(("image",)))
-
-        permissive = round_trip(get_validator(TokenizerVersion.v3, ValidationMode.serving))
-        permissive.validate_messages(image_messages)
-
-        strict = round_trip(get_validator(TokenizerVersion.v3, ValidationMode.serving, image_config=None))
-        with pytest.raises(InvalidUserMessageException, match=r"Image chunks in user message are not supported"):
-            strict.validate_messages(image_messages)
+    @pytest.mark.parametrize("missing_kwarg", ["image_config", "audio_config", "special_tokens"])
+    def test_capability_kwargs_are_required(self, missing_kwarg: str) -> None:
+        kwargs: dict[str, Any] = {
+            "image_config": None,
+            "audio_config": None,
+            "special_tokens": frozenset(),
+        }
+        del kwargs[missing_kwarg]
+        with pytest.raises(TypeError, match=missing_kwarg):
+            get_validator(TokenizerVersion.v3, ValidationMode.serving, **kwargs)
+        with pytest.raises(TypeError, match=missing_kwarg):
+            MistralRequestValidatorV3(ValidationMode.serving, **kwargs)

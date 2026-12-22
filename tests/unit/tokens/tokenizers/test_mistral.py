@@ -157,7 +157,12 @@ def test_round_trip_keeps_custom_validator_and_normalizer(
     loaded = MistralTokenizer.from_file(MistralTokenizer._data_path() / "mistral_instruct_tokenizer_240323.model.v3")
     tokenizer = MistralTokenizer(
         loaded.instruct_tokenizer,
-        validator=_CustomValidator(mode=ValidationMode.serving),
+        validator=_CustomValidator(
+            mode=ValidationMode.serving,
+            image_config=None,
+            audio_config=None,
+            special_tokens=loaded.instruct_tokenizer.tokenizer.special_tokens,
+        ),
         request_normalizer=_CustomNormalizer(
             UserMessage, AssistantMessage, ToolMessage, SystemMessage, InstructRequest, None
         ),
@@ -590,7 +595,12 @@ def test_encode_chat_completion_serving_requires_model() -> None:
     _, normalizer, encoder = _build_mocks()
     tokenizer: MistralTokenizer = MistralTokenizer(
         instruct_tokenizer=encoder,
-        validator=MistralRequestValidatorV3(mode=ValidationMode.serving),
+        validator=MistralRequestValidatorV3(
+            mode=ValidationMode.serving,
+            image_config=None,
+            audio_config=None,
+            special_tokens=frozenset(),
+        ),
         request_normalizer=normalizer,
     )
     with pytest.raises(expected_exception=InvalidRequestException, match="Model name parameter is required"):
@@ -1075,6 +1085,8 @@ def test_encode_fim_v3_missing_special_tokens_raises_invalid_request() -> None:
     validator = get_validator(
         TokenizerVersion.v3,
         ValidationMode.serving,
+        image_config=None,
+        audio_config=None,
         special_tokens=frozenset({SpecialTokens.bos, SpecialTokens.eos}),
     )
     tokenizer: MistralTokenizer = MistralTokenizer(

@@ -1,7 +1,7 @@
 import re
 from collections.abc import Sequence
-from enum import Enum, StrEnum, auto
-from typing import Final, Generic, Literal, assert_never
+from enum import StrEnum, auto
+from typing import Final, Generic, assert_never
 
 from mistral_common.exceptions import (
     InvalidAssistantMessageException,
@@ -48,13 +48,6 @@ from mistral_common.tokens.tokenizers.audio import AudioConfig
 from mistral_common.tokens.tokenizers.base import InstructRequestType, SpecialTokens, TokenizerVersion
 from mistral_common.tokens.tokenizers.image import ImageConfig
 from mistral_common.utils.json_utils import validate_json_schema_by_draft7
-
-
-class _UnsetType(Enum):
-    UNSET = auto()
-
-
-_UNSET: Final = _UnsetType.UNSET
 
 _NULL_TOOL_CALL_ID = "null"
 _TOOL_CALL_ID_REGEX = re.compile(r"^[a-zA-Z0-9]{9}$")
@@ -160,7 +153,9 @@ class MistralRequestValidator(Generic[UserMessageType, AssistantMessageType, Too
     Examples:
         >>> from mistral_common.protocol.instruct.messages import UserMessage
         >>> from mistral_common.protocol.instruct.request import InstructRequest
-        >>> validator = MistralRequestValidator()
+        >>> validator = MistralRequestValidator(
+        ...     image_config=None, audio_config=None, special_tokens=frozenset()
+        ... )
         >>> request = InstructRequest(messages=[UserMessage(content="Hello how are you ?")])
         >>> _ = validator.validate_request(request)
     """
@@ -171,10 +166,10 @@ class MistralRequestValidator(Generic[UserMessageType, AssistantMessageType, Too
         self,
         mode: ValidationMode = ValidationMode.test,
         *,
-        image_config: ImageConfig | None | Literal[_UnsetType.UNSET] = _UNSET,
-        audio_config: AudioConfig | None | Literal[_UnsetType.UNSET] = _UNSET,
-        special_tokens: frozenset[SpecialTokens] | None = None,
-    ):
+        image_config: ImageConfig | None,
+        audio_config: AudioConfig | None,
+        special_tokens: frozenset[SpecialTokens],
+    ) -> None:
         r"""Initialize the MistralRequestValidator.
 
         Args:
@@ -182,19 +177,16 @@ class MistralRequestValidator(Generic[UserMessageType, AssistantMessageType, Too
                 Defaults to `ValidationMode.test`. See
                 [`ValidationMode`][mistral_common.protocol.instruct.validator.ValidationMode]
                 for the rules applied in each mode.
-            image_config: Optional image configuration of the loaded tokenizer.
-                When omitted, image chunks allowed by the tokenizer version are
-                accepted without capability checks. Pass `None` explicitly when
-                the loaded tokenizer has no image encoder to reject image chunks.
-            audio_config: Optional audio configuration of the loaded tokenizer.
-                When omitted, audio chunks allowed by the tokenizer version are
-                accepted without capability checks. Pass `None` explicitly when
-                the loaded tokenizer has no audio encoder to reject audio chunks.
-            special_tokens: Known `SpecialTokens` members present in the loaded
-                tokenizer. When `None` (default), special-token capability checks
-                are skipped; when provided, features requiring optional special
-                tokens (e.g. `[THINK]`/`[/THINK]`, `[PREFIX]`/`[SUFFIX]`) are
-                validated against this set.
+            image_config: Image configuration of the loaded tokenizer, or `None`
+                when the tokenizer has no image encoder (in which case image
+                chunks are rejected).
+            audio_config: Audio configuration of the loaded tokenizer, or `None`
+                when the tokenizer has no audio encoder (in which case audio
+                chunks are rejected).
+            special_tokens: `SpecialTokens` members present in the loaded
+                tokenizer. Features requiring optional special tokens (e.g.
+                `[THINK]`/`[/THINK]`, `[PREFIX]`/`[SUFFIX]`) are validated
+                against this set.
         """
         self._mode = mode
         self._image_config = image_config
@@ -232,7 +224,9 @@ class MistralRequestValidator(Generic[UserMessageType, AssistantMessageType, Too
 
         Examples:
             >>> from mistral_common.protocol.instruct.messages import UserMessage, AssistantMessage
-            >>> validator = MistralRequestValidator()
+            >>> validator = MistralRequestValidator(
+            ...     image_config=None, audio_config=None, special_tokens=frozenset()
+            ... )
             >>> messages = [AssistantMessage(content="Hi"), UserMessage(content="Hello")]
             >>> validator.validate_messages(messages)
         """
@@ -261,7 +255,9 @@ class MistralRequestValidator(Generic[UserMessageType, AssistantMessageType, Too
         Examples:
             >>> from mistral_common.protocol.instruct.messages import UserMessage
             >>> from mistral_common.protocol.instruct.request import InstructRequest
-            >>> validator = MistralRequestValidator()
+            >>> validator = MistralRequestValidator(
+            ...     image_config=None, audio_config=None, special_tokens=frozenset()
+            ... )
             >>> request = InstructRequest(messages=[UserMessage(content="Hello")])
             >>> validated_request = validator.validate_request(request)
         """
@@ -317,7 +313,7 @@ class MistralRequestValidator(Generic[UserMessageType, AssistantMessageType, Too
                     f"Audio chunks in {role} message are not supported by this tokenizer: "
                     "no audio config is configured."
                 )
-            if self._special_tokens is not None and isinstance(chunk, ThinkChunk):
+            if isinstance(chunk, ThinkChunk):
                 missing = [
                     token.value
                     for token in (SpecialTokens.begin_think, SpecialTokens.end_think)
@@ -650,7 +646,9 @@ class MistralRequestValidatorV3(MistralRequestValidator):
     This validator adds additional validation for tool call IDs.
 
     Examples:
-        >>> validator = MistralRequestValidatorV3()
+        >>> validator = MistralRequestValidatorV3(
+        ...     image_config=None, audio_config=None, special_tokens=frozenset()
+        ... )
     """
 
     def _validate_user_content_chunks(self, content: str | Sequence[ContentChunk] | None) -> None:
@@ -671,21 +669,17 @@ class MistralRequestValidatorV3(MistralRequestValidator):
 
         Raises:
             InvalidRequestException: If `request` is not a `FIMRequest`, or if
-                `special_tokens` was provided and does not contain both
-                `[PREFIX]` and `[SUFFIX]`.
+                `special_tokens` does not contain both `[PREFIX]` and `[SUFFIX]`.
         """
         super().validate_fim_request(request)
-        if self._special_tokens is not None:
-            missing = [
-                token.value
-                for token in (SpecialTokens.prefix, SpecialTokens.suffix)
-                if token not in self._special_tokens
-            ]
-            if missing:
-                raise InvalidRequestException(
-                    f"FIM is not supported by this tokenizer: missing special token"
-                    f"{'s' if len(missing) > 1 else ''} {', '.join(missing)}."
-                )
+        missing = [
+            token.value for token in (SpecialTokens.prefix, SpecialTokens.suffix) if token not in self._special_tokens
+        ]
+        if missing:
+            raise InvalidRequestException(
+                f"FIM is not supported by this tokenizer: missing special token"
+                f"{'s' if len(missing) > 1 else ''} {', '.join(missing)}."
+            )
         return request
 
     def _validate_tool_message_id(self, message: ToolMessageType) -> None:
@@ -759,7 +753,9 @@ class MistralRequestValidatorV5(MistralRequestValidatorV3):
         For requests containing audio, this validator ensures that no system prompt is present.
 
     Examples:
-        >>> validator = MistralRequestValidatorV5()
+        >>> validator = MistralRequestValidatorV5(
+        ...     image_config=None, audio_config=None, special_tokens=frozenset()
+        ... )
     """
 
     _allow_tool_call_and_content: bool = True
@@ -927,32 +923,30 @@ def get_validator(
     version: TokenizerVersion,
     mode: ValidationMode,
     *,
-    image_config: ImageConfig | None | Literal[_UnsetType.UNSET] = _UNSET,
-    audio_config: AudioConfig | None | Literal[_UnsetType.UNSET] = _UNSET,
-    special_tokens: frozenset[SpecialTokens] | None = None,
+    image_config: ImageConfig | None,
+    audio_config: AudioConfig | None,
+    special_tokens: frozenset[SpecialTokens],
 ) -> MistralRequestValidator:
     r"""Get the appropriate validator for a given tokenizer version and validation mode.
 
     The validator version matches the tokenizer version and enforces the
-    content chunk types, tool call ID rules, and model settings supported by
-    that version. When capability arguments are supplied (as done by
-    `MistralTokenizer.from_file`), requests referencing media or special-token
-    features absent from the loaded tokenizer are rejected with `Invalid*`
-    exceptions.
+    content chunk types, tool call ID rules, model settings, and loaded
+    tokenizer capabilities supported by that version. Requests referencing
+    media or special-token features absent from the loaded tokenizer are
+    rejected with `Invalid*` exceptions.
 
     Args:
         version: The tokenizer version the validator should match.
         mode: The validation mode (serving, finetuning, test, or agnostic)
             controlling which constraints are enforced.
-        image_config: Optional image configuration of the loaded tokenizer.
-            Omit to skip image capability checks; pass `None` to reject image
-            chunks.
-        audio_config: Optional audio configuration of the loaded tokenizer.
-            Omit to skip audio capability checks; pass `None` to reject audio
-            chunks.
-        special_tokens: Optional set of `SpecialTokens` members supported by
-            the loaded tokenizer. Omit (`None`) to skip special-token capability
-            checks.
+        image_config: Image configuration of the loaded tokenizer, or `None`
+            when the tokenizer has no image encoder (in which case image chunks
+            are rejected).
+        audio_config: Audio configuration of the loaded tokenizer, or `None`
+            when the tokenizer has no audio encoder (in which case audio chunks
+            are rejected).
+        special_tokens: `SpecialTokens` members supported by the loaded
+            tokenizer.
 
     Returns:
         The validator instance appropriate for the version, mode, and capabilities.
